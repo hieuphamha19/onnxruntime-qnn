@@ -541,5 +541,72 @@ void AssertNodeInputsDistinctInQnnGraph(const std::filesystem::path& dump_dir,
   }
 }
 
+void AssertReductionInQnnGraph(const std::filesystem::path& dump_dir,
+                               const std::string& op,
+                               size_t expected_count,
+                               uint32_t rank) {
+  if (::testing::Test::IsSkipped()) return;
+  std::filesystem::path json_path;
+  ASSERT_TRUE(FindQnnJsonGraph(dump_dir, json_path)) << "No QNN JSON graph file found in " << dump_dir;
+  nlohmann::json root;
+  ASSERT_TRUE(ParseQnnJsonGraph(json_path, root)) << "Failed to parse QNN JSON graph: " << json_path;
+  SCOPED_TRACE(json_path.string());
+  size_t count = 0;
+  try {
+    const auto& graph = root.at("graph");
+    const auto& tensors = graph.at("tensors");
+    for (const auto& node : graph.at("nodes")) {
+      if (node.at("type") != op) continue;
+      ++count;
+      const auto& axes = node.at("tensor_params").at("axes");
+      ASSERT_EQ(axes.size(), 1u);
+      const auto& axes_tensor = axes.begin().value();
+      EXPECT_EQ(axes_tensor.at("dims"), nlohmann::json(std::vector<uint32_t>{rank}));
+      EXPECT_EQ(axes_tensor.at("data_type").get<uint32_t>(), QNN_DATATYPE_UINT_32);
+      std::vector<uint32_t> expected_axes;
+      for (uint32_t axis = 0; axis < rank; ++axis) expected_axes.push_back(axis);
+      EXPECT_EQ(axes_tensor.at("data"), nlohmann::json(expected_axes));
+      const auto bool_key = std::to_string(static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
+      EXPECT_EQ(node.at("scalar_params").at("keep_dims").at(bool_key).get<uint32_t>(), 1u);
+      const auto& outputs = node.at("output_names");
+      ASSERT_EQ(outputs.size(), 1u);
+      EXPECT_EQ(tensors.at(outputs[0].get<std::string>()).at("dims"),
+                nlohmann::json(std::vector<uint32_t>(rank, 1u)));
+    }
+  } catch (const std::exception& ex) {
+    FAIL() << "Failed to inspect reduction " << op << ": " << ex.what();
+  }
+  EXPECT_EQ(count, expected_count);
+}
+
+void AssertOpOutputShapesInQnnGraph(const std::filesystem::path& dump_dir,
+                                    const std::string& op,
+                                    uint32_t data_type,
+                                    const std::vector<uint32_t>& expected_dims,
+                                    size_t expected_count) {
+  if (::testing::Test::IsSkipped()) return;
+  std::filesystem::path json_path;
+  ASSERT_TRUE(FindQnnJsonGraph(dump_dir, json_path)) << "No QNN JSON graph file found in " << dump_dir;
+  nlohmann::json root;
+  ASSERT_TRUE(ParseQnnJsonGraph(json_path, root)) << "Failed to parse QNN JSON graph: " << json_path;
+  SCOPED_TRACE(json_path.string());
+  size_t count = 0;
+  try {
+    const auto& graph = root.at("graph");
+    for (const auto& node : graph.at("nodes")) {
+      if (node.at("type") != op) continue;
+      for (const auto& output : node.at("output_names")) {
+        const auto& tensor = graph.at("tensors").at(output.get<std::string>());
+        if (tensor.at("data_type").get<uint32_t>() != data_type) continue;
+        ++count;
+        EXPECT_EQ(tensor.at("dims"), nlohmann::json(expected_dims)) << output;
+      }
+    }
+  } catch (const std::exception& ex) {
+    FAIL() << "Failed to inspect " << op << " output shapes: " << ex.what();
+  }
+  EXPECT_EQ(count, expected_count);
+}
+
 }  // namespace test
 }  // namespace onnxruntime

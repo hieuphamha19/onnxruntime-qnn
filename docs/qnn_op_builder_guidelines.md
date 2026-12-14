@@ -1,6 +1,6 @@
 # QNN EP Op Builder — Developer Guidelines
 
-A checklist for implementing an op builder that translates a new ONNX operator to QNN ops. (For collapsing a **multi-op ONNX subgraph** into one QNN op, you want a node-group fusion instead — see [qnn_node_group_fusion_guidelines.md](qnn_node_group_fusion_guidelines.md). That's a different mechanism.)
+A checklist for implementing an op builder that translates one `OrtNodeUnit` into one or more QNN nodes. For a pattern spanning multiple NodeUnits, use a [node-group fusion](qnn_node_group_fusion_guidelines.md), which can also emit multiple QNN nodes.
 
 All file paths are relative to the repo root.
 
@@ -9,7 +9,7 @@ All file paths are relative to the repo root.
 - **Check for an equivalent QNN op and reuse the existing builder.** Look in the `GetQnnOpType` map ([base_op_builder.h](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.h)) — it's the single record of ONNX↔QNN equivalences (e.g. `SimplifiedLayerNormalization`→`QNN_OP_RMS_NORM`, `LeakyRelu`→`QNN_OP_PRELU`, `Upsample`→`QNN_OP_RESIZE`).
 - Decision order: **reuse an existing builder → if new, do a 1:1 translation → decompose into multiple QNN nodes if no single equivalent exists → open the QDQ unit only when quant handling demands it.**
 - If it's a clean 1:1 op with no attributes, don't write a class at all — register it with `CreateSimpleOpBuilder`.
-- **One ONNX node → one-or-more QNN nodes is an op builder (this doc). Multiple ONNX nodes → one QNN op is a *fusion*** ([qnn_node_group_fusion_guidelines.md](qnn_node_group_fusion_guidelines.md)). Decomposition (§8) stays in op-builder territory — it is the op-builder fan-*out*, the mirror image of a fusion's fan-*in*.
+- **Choose by NodeUnit ownership, not QNN node count.** An op builder handles one NodeUnit, which may already contain a QDQ group. Use a [fusion](qnn_node_group_fusion_guidelines.md) when matching spans NodeUnits or requires specialized group handling. Either mechanism may emit one or more QNN nodes.
 
 ## 0.5. What a Builder Operates On — `OrtNodeUnit`
 
@@ -62,20 +62,22 @@ All file paths are relative to the repo root.
 - Use the macros: `RETURN_IF`, `RETURN_IF_NOT`, `RETURN_IF_ERROR`, `MAKE_EP_FAIL`.
 - For most ops the base `IsOpSupported` suffices — it dry-runs the build and lets QNN's validation API reject.
 - Override it to reject up front: bad rank/shape, unsupported attribute values, dynamic-vs-constant input mismatches, backend restrictions.
+- Check ONNX semantic requirements as well as backend acceptance. A successful QNN configuration check does not prove that runtime values satisfy an index bound; see §12.5.
 
 ## 7. Inputs, Initializers & Params
 
 - An ONNX input that QNN expects as a **param** (e.g. Tile `repeats`, Reshape `shape`) must be *skipped* in `ProcessInputs` and turned into a `QnnParamWrapper` in `ProcessAttributesAndOutputs` — otherwise QNN gets a spurious extra graph input.
 - Unpack constant inputs with `GetConstantTensor` + `UnpackInitializerData`.
+- **Initializer presence is not proof of constness.** Use [onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.h:QnnModelWrapper::IsConstantInput](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.h), which checks ORT's constant-initializer flag, or `TensorInfo::is_initializer` after successful tensor-info lookup. An initializer that is also an overridable graph input must remain runtime data.
 - **Optional / missing inputs:** an absent IODef has an empty `name` and `Exists()` returns false ([ort_api.h](../onnxruntime/core/providers/qnn/ort_api.h)). Always check `inputs[i].Exists()` before processing an optional input (e.g. RMSNorm scale, [rmsnormalization_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/rmsnormalization_op_builder.cc)). The base pipeline already skips empty names in `ProcessDataTypes` and `ProcessInt64Tensors`.
-- **int64 is mostly handled for you.** `AddToModelBuilder` runs `ProcessInt64Tensors`, which auto-inserts an int64→int32 `Cast` for every int64 *dynamic input tensor* ([base_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc)); `ProcessOutputs` auto-casts int64/uint64 *graph outputs* to int32/uint32 ([base_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc)). You only hand-downcast with `SafeInt<...>` when pulling **initializer bytes into a QNN param tensor** (e.g. Tile `repeats`→`multiples`, [tile_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/tile_op_builder.cc)).
+- **The base pipeline supplies dtype conversions, not value-range checks.** [onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc:BaseOpBuilder::ProcessInt64Tensors](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc) inserts INT64→INT32 input casts; its output-processing path can use narrowed intermediate tensors and restore the ONNX graph-output dtype. For index values or initializer-backed parameters, establish the semantic bounds and representability before narrowing; a runtime Cast does not do that for you.
 - For each param: build the `QnnParamWrapper`, `push_back(GetParamTensorName())`, then `AddParamWrapper`.
 - Set the `Qnn_Scalar_t` `dataType` and its matching union field together — a mismatch compiles but corrupts the value.
 - **Don't hand-roll outputs** — call the base `ProcessOutputs(...)`. It handles graph-output detection, int64/uint64→int32/uint32 cast insertion, the qparam-override callback, and node emission. Note: base `ProcessAttributesAndOutputs` **early-returns OK if `input_names` is empty** ([base_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc)) — a node that processes zero inputs silently emits no QNN node.
 
 ## 8. Decomposition — One ONNX Op → Multiple QNN Nodes
 
-- **When needed:** QNN has no single equivalent op, or its equivalent has shape/axis/dtype constraints the ONNX op doesn't (e.g. `LayerNormalization` → LayerNorm → Mul → Add when scale/bias must be externalized: [layernormalization_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/layernormalization_op_builder.cc)). Note: "decomposition" here is the op-builder fan-*out* (1 ONNX op → many QNN nodes); the fusion doc uses "decomposition" for the opposite — the multi-node ONNX *pattern* a fusion collapses back into one QNN op. Don't confuse the two.
+- **When needed:** QNN has no single equivalent op, or its equivalent has shape/axis/dtype constraints the ONNX op doesn't (e.g. `LayerNormalization` → LayerNorm → Mul → Add when scale/bias must be externalized: [layernormalization_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/layernormalization_op_builder.cc)). Decomposing one NodeUnit stays in the op builder; matching several NodeUnits belongs in a fusion even when its lowering also emits several QNN nodes.
 - **Name intermediate *tensors*** with `utils::NodeUnitBaseName(node_unit) + "_suffix"` (deterministic). Avoid `UniqueNameGenerator` for tensor names — it is a stateful global counter that produces different names in GetCapability vs. Compile, causing the second pass to create a duplicate instead of reusing the first-pass tensor (see §12.5 footgun). `UniqueNameGenerator` is acceptable for QNN *node* names, which are not cross-referenced between passes. Note: many existing builders pre-date this guideline and still use `UniqueNameGenerator` for tensor names; those are known issues to be cleaned up incrementally.
 - Register each intermediate as a `QNN_TENSOR_TYPE_NATIVE` tensor (`QnnTensorWrapper` + `AddTensorWrapper`) **before** the node that produces it; only the final tensor gets a graph-output type.
 - Chain `CreateQnnNode` calls by threading a `current` cursor from each node's output into the next node's input; pass the same `do_op_validation` flag to every call.
@@ -98,10 +100,11 @@ All file paths are relative to the repo root.
 ## 10.5. The `do_op_validation` Pass
 
 - These two executions map to the EP's two phases: `do_op_validation=true` runs during **Phase 1 / GetCapability** (via `QnnNodeUnitWrapper::IsSupported` → `IsOpSupported`), and `do_op_validation=false` runs during **Phase 2 / Compile** (via `QnnNodeUnitWrapper::AddToModelBuilder`, [qnn_node_group.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc)).
-- `IsOpSupported` calls `AddToModelBuilder(..., do_op_validation=true)` ([base_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc)) — **the same build path runs**, but `CreateQnnNode` calls QNN's *validation* API instead of materializing the node.
+- [onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc:BaseOpBuilder::IsOpSupported](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc) calls the shared build path with `do_op_validation=true`. [onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc:QnnModelWrapper::CreateQnnNode](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc) then validates the supplied configuration instead of appending a graph node.
 - **Your hooks run in BOTH passes** (support-check and real build). Guard one-time / irreversible work with `if (do_op_validation)` (e.g. Tile's constant-input check, [tile_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/tile_op_builder.cc)).
-- The int64 *output* cast is intentionally suppressed during validation (`... && !do_op_validation`, [base_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc)).
-- When decomposing, **thread the same `do_op_validation`** into every `CreateQnnNode` / `AddTransposeNode` call.
+- When adding a lowering, **thread the same `do_op_validation` into every emitted helper operation**, including Reshape, Transpose, Cast, Concat, and the final output operation. Validate the actual input count, shapes, dtypes, quantization parameters, scalar/tensor parameters, and tensor roles: intermediates stay `NATIVE`; an exposed final output is `APP_READ`.
+- A shared entry point alone does not guarantee identical validation and emission. Audit branches and helper defaults: [onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc:BaseOpBuilder::ProcessInt64Tensors](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc) currently inserts casts with validation disabled; the output-processing path also has cast-specific branches. These existing exceptions are not a template for omitting checks in a new lowering.
+- Direct configuration validation through [onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc:QnnModelWrapper::ValidateQnnNode](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc) is an alternative when every probed operation matches what emission creates. A dtype-only probe or one representative helper is insufficient. For fusion rollback and mock-graph lifetime rules, see the [fusion guide](qnn_node_group_fusion_guidelines.md), §§5 and 8.
 
 ## 11. Quantization / QDQ (HTP)
 
@@ -130,16 +133,20 @@ The sections above cover the "simple op" path. Conv, MatMulNBits, RNNs, and any 
 
 When a **graph output**'s QNN dtype is narrower than the ONNX dtype — int64→int32, or anything your `GetSupportedOutputDataType` override changes — the base `ProcessOutputs` automatically appends a trailing `QNN_OP_CAST` to restore the ONNX-visible dtype ([base_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc), collected in `cast_node_info_vec`). *Internal* tensors keep the narrowed type. Consequences:
 - Override `GetSupportedOutputDataType` to narrow a dtype and you get the restoring cast for free — **only for graph outputs**.
-- This is suppressed during the validation pass (`&& !do_op_validation`).
+- Validation behavior differs between the built-in INT64/UINT64 output branch and an overridden supported dtype; inspect [onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc:BaseOpBuilder::ProcessOutputs](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc) rather than assuming every restoring cast is validated or suppressed.
 - If you hand-roll outputs (decomposition), you must replicate this cast yourself for narrowed graph outputs (see TopK/NonZero for the pattern).
 
 ### "The QNN validator lies" — reject in `IsOpSupported` to keep CPU fallback working
 
 The QNN op-config validation API sometimes **accepts** a node that later fails at `graphFinalize`. If you let such a node be claimed during partitioning, the whole partition's Compile aborts (no fallback at that stage). The fix is to **preemptively reject the unsupported case in `IsOpSupported`** so it cleanly falls back to CPU. Canonical example with the full explanation in-comment: [isinf_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/isinf_op_builder.cc) ("validator accepts the node... graphFinalize then fails with error 1002"). The same defensive rejection recurs in nonzero, gemm, matmul, scatternd, rotary, and stft builders. **Rule of thumb:** if you know a config the backend can't actually finalize, reject it up front rather than trusting the validator.
 
-### Negative / int64 indices silently fall back to CPU — normalize them
+### Index normalization and runtime bounds
 
-QNN drops a node to CPU on a single negative static index. For index ops (Gather/GatherND/ScatterND), host-normalize negative/int64 ONNX indices to non-negative INT32 with the shared helper `NormalizeIndicesBytes` / `AddNormalizedIndicesTensor` ([normalize_indices_utils.h](../onnxruntime/core/providers/qnn/builder/opbuilder/normalize_indices_utils.h)) — it uses an int64 accumulator to avoid int32 wraparound and inserts a runtime Cast for *dynamic* int64 indices.
+For static Gather/Scatter indices, [onnxruntime/core/providers/qnn/builder/opbuilder/normalize_indices_utils.cc:utils::NormalizeIndicesBytes](../onnxruntime/core/providers/qnn/builder/opbuilder/normalize_indices_utils.cc) normalizes negatives using INT64 arithmetic and checks bounds before narrowing to INT32. [onnxruntime/core/providers/qnn/builder/opbuilder/normalize_indices_utils.cc:utils::AddNormalizedIndicesTensor](../onnxruntime/core/providers/qnn/builder/opbuilder/normalize_indices_utils.cc) inserts a Cast for dynamic INT64 indices; it does not correct negative runtime values or check their bounds.
+
+- For new index lowering, check the original value against the ONNX interval in INT64, then normalize and verify INT32 representability before narrowing. [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc:GetNormalizedPosition](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc) checks `[-N, N-1]` and the supported sequence length before creating the static index.
+- Runtime Cast/Add/Select normalization does not establish bounds. If the lowering has no runtime guard that preserves required invalid-index behavior, decline support so CPU fallback handles it. Do not clamp values or assume QNN Gather will raise an ONNX-compatible error.
+- **SequenceAt fusion specifically requires a constant initializer position.** Dynamic, computed, and overridable positions remain on CPU; this is not a blanket support rule for Gather/Scatter builders. Keep each operator's support policy and runtime checks explicit.
 - **Footgun:** Gather uses a **deterministic** rename for the rewritten indices ([gather_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/gather_op_builder.cc)), **not** `UniqueNameGenerator` — the unique generator is stateful/global and would emit a different name on the second (Compile) pass, duplicating the tensor. Use `UniqueNameGenerator` only when the tensor is created unconditionally on every pass.
 
 ### Quantization beyond the basics
@@ -180,7 +187,10 @@ The basic doc covers `AddZeroBiasInput` and output-qparam override. Quantized **
 - CPU/float path: `BuildOpTestCase` + `RunQnnModelTest`.
 - HTP/QDQ path: `TestQDQModelAccuracy` — cover **both** uint8 and uint16 (uint16 with `use_contrib_qdq=true`).
 - Always include a negative test asserting `ExpectedEPNodeAssignment::None` for configs your `IsOpSupported` rejects.
-- Run `onnxruntime_test_all --gtest_filter="*QNN*MyOp*"` (run the full `*QNN*` suite if you changed `base_op_builder.*`).
+- For operators that require runtime index errors, assert session initialization succeeds and check placement when CPU fallback is expected; invalid positions must fail during `Run`. Cover valid boundary values, both invalid bounds, INT32/INT64 extremes, computed positions, and overridable initializers. Use distinct deterministic payloads so a wrong selected element fails; see [onnxruntime/test/providers/qnn/qnn_node_group/sequence_at_fusion_test.cc:CheckSequenceAtPositions](../onnxruntime/test/providers/qnn/qnn_node_group/sequence_at_fusion_test.cc).
+- Check returned tensor dtype, shape, element count, and value. An ONNX scalar must still return shape `{}` when its QNN tensor uses `[1]`; require the correct dtype before typed data access. See [onnxruntime/test/providers/qnn/qnn_node_group/sequence_test_utils.h:AssertSequenceLengthValue](../onnxruntime/test/providers/qnn/qnn_node_group/sequence_test_utils.h).
+- For decompositions, assert operation counts together with parameters and intermediate shapes so checks cannot pass on an empty dump. See [onnxruntime/test/providers/qnn/qnn_node_group/qnn_graph_checker.cc:AssertReductionInQnnGraph](../onnxruntime/test/providers/qnn/qnn_node_group/qnn_graph_checker.cc) for axes, `keep_dims`, and reduced-shape assertions.
+- Run the matching tests in `onnxruntime_provider_test` (see [cmake/onnxruntime_unittests.cmake](../cmake/onnxruntime_unittests.cmake)); broaden coverage when shared builders change. Use a build with internal-symbol access for direct component tests, confirm the filter executes nonzero tests, and report backend skips separately. See the [test tier guidance](../onnxruntime/test/providers/qnn/README.md).
 
 ## 14. Common Pitfalls
 

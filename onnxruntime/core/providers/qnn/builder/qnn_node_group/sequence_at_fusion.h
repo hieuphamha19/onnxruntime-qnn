@@ -20,7 +20,7 @@ class QnnModelWrapper;
 /// Fuses the two-node pattern
 ///   SequenceConstruct(t0..tN-1) -> seq -> SequenceAt(seq, pos) -> out
 /// into a sequence of QNN primitives that consume only tensor-typed edges:
-///   Reshape x N  →  Concat(axis=0)  →  Gather(axis=0)
+///   Reshape x N -> Concat(axis=0, N > 1) -> Gather(axis=0) -> Reshape
 ///
 /// Rationale: The QNN EP type system is tensor-only; a standalone SequenceAt
 /// op builder cannot be registered because the sequence-typed input edge
@@ -33,8 +33,8 @@ class QnnModelWrapper;
 ///     (currently float32 and float16 on HTP; other types fall back to CPU EP).
 ///   - The sequence output of SequenceConstruct must have exactly one
 ///     consumer, which must be SequenceAt.
-///   - The position input of SequenceAt must be a scalar of dtype int32 or
-///     int64.
+///   - Position must be a constant scalar int32/int64 initializer in [-N, N-1].
+///   - Dynamic, computed, and overridable positions require CPU fallback.
 ///   - SequenceAt must be a SingleNode (not QDQ-wrapped).
 /// </summary>
 class SequenceAtFusion : public IQnnNodeGroup {
