@@ -36,7 +36,7 @@ static GetTestModelFn BuildSequenceLengthTestCase(const std::vector<int64_t>& el
     for (int i = 0; i < num_elements; ++i) {
       const std::string name = "elem_" + std::to_string(i);
       auto def = TestInputDef<float>(elem_shape, /*is_initializer=*/false,
-                                     std::vector<float>(static_cast<size_t>(SizeFromDims(elem_shape)),
+                                     std::vector<float>(SizeOfShape(elem_shape),
                                                         static_cast<float>(i + 1)));
       MakeTestInput(builder, name, def);
       elem_names.push_back(name);
@@ -143,7 +143,7 @@ static void CheckSequenceLengthRejection(const ProviderOptions& options, LengthR
         if (rejection == LengthRejection::Heterogeneous && i == 1) shape = {4};
         if (rejection == LengthRejection::ZeroDimension) shape = {2, 0};
         builder.MakeInput<float>("elem_" + std::to_string(i), shape,
-                                 std::vector<float>(static_cast<size_t>(SizeFromDims(shape)), static_cast<float>(i + 1)));
+                                 std::vector<float>(SizeOfShape(shape), static_cast<float>(i + 1)));
       }
       const bool later = rejection == LengthRejection::SymbolicLater ||
                          rejection == LengthRejection::UnknownDimensionLater ||
@@ -158,11 +158,11 @@ static void CheckSequenceLengthRejection(const ProviderOptions& options, LengthR
       }
       builder.AddNode("seq_construct", "SequenceConstruct", {"elem_0", "elem_1"}, {"sequence"});
     }
-    builder.MakeOutput<int64_t>("length", {});
+    builder.MakeOutput<int64_t>("length", std::vector<int64_t>{});
     builder.AddNode("seq_len", "SequenceLength", {"sequence"}, {"length"});
     if (rejection == LengthRejection::MixedFanOut) {
       builder.MakeScalarInitializer<int64_t>("position", 0);
-      builder.MakeOutput<float>("element", {2, 3});
+      builder.MakeOutput<float>("element", std::vector<int64_t>{2, 3});
       builder.AddNode("seq_at", "SequenceAt", {"sequence", "position"}, {"element"});
     } else if (rejection == LengthRejection::SequenceOutput) {
       auto* output = builder.graph_->add_output();

@@ -120,7 +120,7 @@ std::unique_ptr<IQnnNodeGroup> SequenceLengthFusion::TryFusion(
     }
   }
 
-  // Step 7: QNN op validation — probe the emitted graph on the target backend.
+  // Step 7: Validate the complete emitted graph on the target backend.
   auto group = std::make_unique<SequenceLengthFusion>(std::move(candidate->sequence), *seq_len_unit_ptr);
   if (!group->IsSupported(qnn_model_wrapper, logger).IsOK()) {
     return nullptr;
@@ -207,159 +207,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
 
   const std::string base = utils::UniqueNameGenerator().New(seq_construct_unit);
 
-  // ------------------------------------------------------------------
-  // Validate mode: probe every distinct op category in the emitted chain
-  // with the actual element dtype and shapes.
-  // TryFusion Steps 5-6 guarantee: static homogeneous non-scalar shapes,
-  // FP32 or FP16 dtype, and no overflow.
-  // ------------------------------------------------------------------
-  if (validate) {
-    TensorInfo elem_info{};
-    {
-      auto s = qmw.GetTensorInfo(sequence.Element(0), elem_info);
-      if (!s.IsOK()) return s;
-    }
-
-    std::vector<uint32_t> elem_shape;
-    if (!qmw.GetOnnxShape(sequence.Element(0).shape, elem_shape)) {
-      return MAKE_EP_FAIL("SequenceLengthFusion: cannot get element shape in validate.");
-    }
-    const uint32_t rank = static_cast<uint32_t>(elem_shape.size());
-    const std::vector<uint32_t> keepdims_shape(rank, 1u);
-
-    // Probe 1: ReduceSum (elem_dtype, elem_shape → {1,...,1}).
-    // Pass axes ([0..rank-1]) and keep_dims (true) so the HTP backend can validate
-    // correctly — QNN_OP_REDUCE_SUM requires these params and rejects the op without them.
-    {
-      QnnTensorWrapper rsum_in(base + "_vrsum_in", QNN_TENSOR_TYPE_NATIVE,
-                               elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                               std::vector<uint32_t>(elem_shape));
-      QnnTensorWrapper rsum_out(base + "_vrsum_out", QNN_TENSOR_TYPE_NATIVE,
-                                elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                                std::vector<uint32_t>(keepdims_shape));
-
-      // axes: [0, 1, ..., rank-1]
-      std::vector<uint32_t> axes_shape_v{rank};
-      std::vector<uint32_t> axes_val;
-      axes_val.reserve(rank);
-      for (uint32_t j = 0; j < rank; ++j) axes_val.push_back(j);
-      QnnParamWrapper axes_p(seq_construct_unit.Index(), seq_construct_unit.Name(),
-                             QNN_OP_REDUCE_SUM_PARAM_AXES,
-                             std::move(axes_shape_v), std::move(axes_val));
-
-      // keep_dims: true
-      Qnn_Scalar_t kd_scalar = QNN_SCALAR_INIT;
-      kd_scalar.dataType = QNN_DATATYPE_BOOL_8;
-      kd_scalar.bool8Value = 1;
-      QnnParamWrapper kd_p(seq_construct_unit.Index(), seq_construct_unit.Name(),
-                           QNN_OP_REDUCE_SUM_PARAM_KEEP_DIMS, kd_scalar);
-
-      auto s = qmw.ValidateQnnNode(base + "_vrsum",
-                                   QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_REDUCE_SUM,
-                                   {rsum_in.GetQnnTensor()}, {rsum_out.GetQnnTensor()},
-                                   {axes_p.GetQnnParam(), kd_p.GetQnnParam()});
-      if (!s.IsOK()) return s;
-    }
-
-    // Probe 2: ElementWiseAdd (elem_dtype, {1,...,1} + {1,...,1} → {1,...,1})
-    // for the scalar accumulation chain.
-    {
-      QnnTensorWrapper eadd_a(base + "_veadd_a", QNN_TENSOR_TYPE_NATIVE,
-                              elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                              std::vector<uint32_t>(keepdims_shape));
-      QnnTensorWrapper eadd_b(base + "_veadd_b", QNN_TENSOR_TYPE_NATIVE,
-                              elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                              std::vector<uint32_t>(keepdims_shape));
-      QnnTensorWrapper eadd_out(base + "_veadd_out", QNN_TENSOR_TYPE_NATIVE,
-                                elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                                std::vector<uint32_t>(keepdims_shape));
-      auto s = qmw.ValidateQnnNode(base + "_veadd",
-                                   QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_ELEMENT_WISE_ADD,
-                                   {eadd_a.GetQnnTensor(), eadd_b.GetQnnTensor()},
-                                   {eadd_out.GetQnnTensor()}, {});
-      if (!s.IsOK()) return s;
-    }
-
-    // Probe 3: Reshape ({1,...,1} → {1}) to collapse the keepdims accumulator.
-    {
-      QnnTensorWrapper rsh_in(base + "_vrsh_in", QNN_TENSOR_TYPE_NATIVE,
-                              elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                              std::vector<uint32_t>(keepdims_shape));
-      QnnTensorWrapper rsh_out(base + "_vrsh_out", QNN_TENSOR_TYPE_NATIVE,
-                               elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                               std::vector<uint32_t>{1u});
-      auto s = qmw.ValidateQnnNode(base + "_vrsh",
-                                   QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_RESHAPE,
-                                   {rsh_in.GetQnnTensor()}, {rsh_out.GetQnnTensor()}, {});
-      if (!s.IsOK()) return s;
-    }
-
-    // Probe 4: ElementWiseMultiply (elem_dtype, {1} × {1} → {1})
-    // for the scalar zero-mask step.
-    {
-      QnnTensorWrapper mul_a(base + "_vmul_a", QNN_TENSOR_TYPE_NATIVE,
-                             elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                             std::vector<uint32_t>{1u});
-      QnnTensorWrapper mul_b(base + "_vmul_b", QNN_TENSOR_TYPE_NATIVE,
-                             elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                             std::vector<uint32_t>{1u});
-      QnnTensorWrapper mul_out(base + "_vmul_out", QNN_TENSOR_TYPE_NATIVE,
-                               elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                               std::vector<uint32_t>{1u});
-      auto s = qmw.ValidateQnnNode(base + "_vmul",
-                                   QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_ELEMENT_WISE_MULTIPLY,
-                                   {mul_a.GetQnnTensor(), mul_b.GetQnnTensor()},
-                                   {mul_out.GetQnnTensor()}, {});
-      if (!s.IsOK()) return s;
-    }
-
-    // Probe 5: Cast (elem_dtype → int64, {1}).
-    {
-      QnnTensorWrapper cast_in(base + "_vcast_in", QNN_TENSOR_TYPE_NATIVE,
-                               elem_info.qnn_data_type, QnnQuantParamsWrapper(),
-                               std::vector<uint32_t>{1u});
-      QnnTensorWrapper cast_out(base + "_vcast_out", QNN_TENSOR_TYPE_NATIVE,
-                                QNN_DATATYPE_INT_64, QnnQuantParamsWrapper(),
-                                std::vector<uint32_t>{1u});
-      auto s = qmw.ValidateQnnNode(base + "_vcast",
-                                   QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_CAST,
-                                   {cast_in.GetQnnTensor()}, {cast_out.GetQnnTensor()}, {});
-      if (!s.IsOK()) return s;
-    }
-
-    // Probe 6: ElementWiseAdd (int64 + int64 → int64) for the final 0+N step.
-    {
-      QnnTensorWrapper add_a(base + "_vadd_a", QNN_TENSOR_TYPE_NATIVE,
-                             QNN_DATATYPE_INT_64, QnnQuantParamsWrapper(),
-                             std::vector<uint32_t>{1u});
-      QnnTensorWrapper add_b(base + "_vadd_b", QNN_TENSOR_TYPE_NATIVE,
-                             QNN_DATATYPE_INT_64, QnnQuantParamsWrapper(),
-                             std::vector<uint32_t>{1u});
-      QnnTensorWrapper add_out(base + "_vadd_out", QNN_TENSOR_TYPE_NATIVE,
-                               QNN_DATATYPE_INT_64, QnnQuantParamsWrapper(),
-                               std::vector<uint32_t>{1u});
-      return qmw.ValidateQnnNode(base + "_vadd",
-                                 QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_ELEMENT_WISE_ADD,
-                                 {add_a.GetQnnTensor(), add_b.GetQnnTensor()},
-                                 {add_out.GetQnnTensor()}, {});
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // Full AddToModelBuilder path
-  //
-  // Per-element ReduceSum + scalar EWAdd chain (memory-efficient variant):
-  //   ReduceSum(elem_i, all axes, keepdims=true) → sum_kd_i  (NATIVE, {1,...,1})
-  //   EWAdd chain: accum_i = EWAdd(accum_{i-1}, sum_kd_i)     (N-1 ops, absent if N=1)
-  //   Reshape(accum, {1})                        → float_sum   (NATIVE, {1})
-  //   EWMul(float_sum, STATIC_ZERO_SCALAR)       → zero_float  (NATIVE, {1})
-  //   Cast(zero_float, float→int64)              → zero_int64  (NATIVE, {1})
-  //   EWAdd(zero_int64, STATIC_N_const)          → length
-  //
-  // Total: 2N+3 QNN nodes.  All intermediates from ReduceSum onward are shape
-  // {1,...,1} or {1} — O(1) memory per intermediate regardless of element size.
-  // ------------------------------------------------------------------
-
+  // Validate and emit the same complete lowering with the actual tensor descriptors.
   // Obtain element shape and dtype from the first input.
   // TryFusion Step 5 guarantees all elements share the same static non-scalar shape.
   std::vector<uint32_t> elem_shape;
@@ -375,7 +223,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
   const uint32_t rank = static_cast<uint32_t>(elem_shape.size());
   const std::vector<uint32_t> keepdims_shape(rank, 1u);  // {1,...,1}, same rank as elem
 
-  // Step 1: Register each element tensor as APP_WRITE (idempotent).
+  // Step 1: Register each actual element tensor for validation and emission.
   // Required so GetGraphInputOutputTensorWrapper finds them in model_tensors_map_
   // and HTP's input-tensor setup does not abort with "zero graph inputs".
   RETURN_IF_ERROR(RegisterSequenceInputs(qmw, sequence, "SequenceLengthFusion: failed to add element tensor."));
@@ -415,7 +263,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
         qmw.CreateQnnNode(
             utils::UniqueNameGenerator().New(output_name, QNN_OP_REDUCE_SUM),
             QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_REDUCE_SUM,
-            {input_name}, {output_name}, {axes_pname, kd_pname}),
+            {input_name}, {output_name}, {axes_pname, kd_pname}, validate),
         "SequenceLengthFusion: failed to create ReduceSum.");
     return Ort::Status();
   };
@@ -445,7 +293,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
         qmw.CreateQnnNode(
             utils::UniqueNameGenerator().New(chain_name, QNN_OP_ELEMENT_WISE_ADD),
             QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_ELEMENT_WISE_ADD,
-            {accum_name, sum_name}, {chain_name}, {}),
+            {accum_name, sum_name}, {chain_name}, {}, validate),
         "SequenceLengthFusion: failed to create EWAdd chain step.");
     accum_name = chain_name;
   }
@@ -464,7 +312,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
         qmw.CreateQnnNode(
             utils::UniqueNameGenerator().New(base + "_reshape_sum", QNN_OP_RESHAPE),
             QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_RESHAPE,
-            {accum_name}, {float_sum_name}, {}),
+            {accum_name}, {float_sum_name}, {}, validate),
         "SequenceLengthFusion: failed to create Reshape.");
   }
 
@@ -492,7 +340,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
       qmw.CreateQnnNode(
           utils::UniqueNameGenerator().New(base + "_zero_mul", QNN_OP_ELEMENT_WISE_MULTIPLY),
           QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_ELEMENT_WISE_MULTIPLY,
-          {float_sum_name, zero_scalar_name}, {zero_float_name}, {}),
+          {float_sum_name, zero_scalar_name}, {zero_float_name}, {}, validate),
       "SequenceLengthFusion: failed to create zero-multiply.");
 
   // Step 6: Cast(zero_float, float→int64) → zero_int64 ({1}, = 0).
@@ -509,7 +357,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
         qmw.CreateQnnNode(
             utils::UniqueNameGenerator().New(base + "_cast_int64", QNN_OP_CAST),
             QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_CAST,
-            {zero_float_name}, {zero_int_name}, {}),
+            {zero_float_name}, {zero_int_name}, {}, validate),
         "SequenceLengthFusion: failed to create Cast.");
   }
 
@@ -537,7 +385,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
   RETURN_IF_NOT(
       qmw.CreateQnnNode(utils::UniqueNameGenerator().New(seq_length_unit),
                         QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_ELEMENT_WISE_ADD,
-                        {zero_int_name, const_name}, {final_output.name}, {}),
+                        {zero_int_name, const_name}, {final_output.name}, {}, validate),
       "SequenceLengthFusion: failed to create EWAdd.");
 
   return Ort::Status();

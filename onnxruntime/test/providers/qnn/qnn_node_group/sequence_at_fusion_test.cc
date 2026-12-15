@@ -36,7 +36,7 @@ static GetTestModelFn BuildSequenceAtTestCase(
       if (use_heterogeneous_shapes && i > 0) {
         shape_i[0] += 1;
       }
-      std::vector<float> values(static_cast<size_t>(SizeFromDims(shape_i)));
+      std::vector<float> values(SizeOfShape(shape_i));
       std::iota(values.begin(), values.end(), static_cast<float>(10 * i));
       auto input_def = TestInputDef<float>(shape_i, /*is_initializer=*/false, values);
       MakeTestInput(builder, name, input_def);
@@ -351,7 +351,7 @@ TEST_F(QnnHTPBackendTests, SequenceAtFusion_ElementFromUpstreamOp) {
     builder.AddNode("relu", "Relu", {"raw"}, {"elem_0"});
     builder.AddNode("seq_construct", "SequenceConstruct", {"elem_0", "elem_1"}, {"sequence"});
     builder.MakeScalarInitializer<int64_t>("position", 0);
-    builder.MakeOutput<float>("output", {2, 3});
+    builder.MakeOutput<float>("output", std::vector<int64_t>{2, 3});
     builder.AddNode("seq_at", "SequenceAt", {"sequence", "position"}, {"output"});
   };
   RunQnnModelTest(build_fn, GetHTPProviderOptions(), 11,
