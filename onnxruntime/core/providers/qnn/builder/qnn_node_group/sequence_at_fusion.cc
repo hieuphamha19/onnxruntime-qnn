@@ -16,7 +16,7 @@
 #include "core/providers/qnn/ort_api.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
-#include "core/providers/qnn/builder/qnn_node_group/utils.h"
+#include "core/providers/qnn/builder/qnn_node_group/sequence_tensor_builder.h"
 
 namespace onnxruntime {
 namespace qnn {
@@ -25,13 +25,13 @@ namespace qnn {
 // CreateOrValidateOnQnn – forward declaration and convenience macros
 // ---------------------------------------------------------------------------
 
-#define ValidateOnQnn(qmw, seq_construct_unit, seq_at_unit) \
-  CreateOrValidateOnQnn((qmw), (seq_construct_unit), (seq_at_unit), true)
-#define CreateOnQnn(qmw, seq_construct_unit, seq_at_unit) \
-  CreateOrValidateOnQnn((qmw), (seq_construct_unit), (seq_at_unit), false)
+#define ValidateOnQnn(qmw, sequence, seq_at_unit) \
+  CreateOrValidateOnQnn((qmw), (sequence), (seq_at_unit), true)
+#define CreateOnQnn(qmw, sequence, seq_at_unit) \
+  CreateOrValidateOnQnn((qmw), (sequence), (seq_at_unit), false)
 
 static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
-                                         const OrtNodeUnit& seq_construct_unit,
+                                         const SequenceState& sequence,
                                          const OrtNodeUnit& seq_at_unit,
                                          bool validate);
 
@@ -55,43 +55,6 @@ static bool IsElementTypeSupported(ONNXTensorElementDataType etype) {
   }
 }
 
-static Ort::Status GetNormalizedPosition(QnnModelWrapper& qmw,
-                                         const OrtNodeUnitIODef& pos_input,
-                                         size_t sequence_length,
-                                         int32_t& normalized_position) {
-  RETURN_IF_NOT(sequence_length > 0 && sequence_length <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
-                "SequenceAtFusion: sequence length is outside the supported int32 range.");
-  RETURN_IF_NOT(pos_input.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
-                    pos_input.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-                "SequenceAtFusion: position must have int32 or int64 type.");
-
-  TensorInfo pos_info{};
-  RETURN_IF_ERROR(qmw.GetTensorInfo(pos_input, pos_info));
-  RETURN_IF_NOT(pos_info.is_initializer, "SequenceAtFusion: position must be a constant initializer.");
-
-  std::vector<uint8_t> raw_bytes;
-  RETURN_IF_ERROR(qmw.UnpackInitializerData(pos_info.initializer_tensor, raw_bytes));
-  int64_t position = 0;
-  if (pos_input.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) {
-    RETURN_IF_NOT(raw_bytes.size() == sizeof(int64_t), "SequenceAtFusion: invalid int64 position initializer.");
-    std::memcpy(&position, raw_bytes.data(), sizeof(int64_t));
-  } else {
-    RETURN_IF_NOT(raw_bytes.size() == sizeof(int32_t), "SequenceAtFusion: invalid int32 position initializer.");
-    int32_t position32 = 0;
-    std::memcpy(&position32, raw_bytes.data(), sizeof(int32_t));
-    position = position32;
-  }
-
-  // Check the original value before normalization or narrowing.
-  const int64_t length = static_cast<int64_t>(sequence_length);
-  RETURN_IF_NOT(position >= -length && position < length, "SequenceAtFusion: static position is out of range.");
-  if (position < 0) {
-    position += length;
-  }
-  normalized_position = static_cast<int32_t>(position);
-  return Ort::Status();
-}
-
 // ---------------------------------------------------------------------------
 // TryFusion
 // ---------------------------------------------------------------------------
@@ -104,77 +67,35 @@ std::unique_ptr<IQnnNodeGroup> SequenceAtFusion::TryFusion(
     const Ort::Logger& logger) {
   ORT_UNUSED_PARAMETER(logger);
 
-  // Step 1: confirm we are starting from a SequenceConstruct SingleNode.
-  if (seq_construct_unit.OpType() != kOpSequenceConstruct ||
-      seq_construct_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
+  auto candidate = TryResolveSequenceConstruct(qnn_model_wrapper, seq_construct_unit, kOpSequenceAt,
+                                               node_to_node_unit, node_unit_to_qnn_node_group);
+  if (!candidate.has_value()) {
     return nullptr;
   }
-
-  // Step 2: Find the unique SequenceAt consumer of SequenceConstruct's sequence output.
-  //
-  // GetConsumers() on a sequence-typed ValueInfo is unreliable — the EP plugin API
-  // only enumerates consumers of tensor-typed edges. The sequence output of
-  // SequenceConstruct is seq(tensor(T)), so GetConsumers() silently returns an empty
-  // list. Instead, get the sequence output name from the raw Node API and scan
-  // node_to_node_unit for every node whose first raw input matches the sequence output.
-  //
-  // We require:
-  //   (a) The sequence output is NOT a graph output — if it were, the graph or another
-  //       EP segment is observing it as a sequence value that we would silently drop.
-  //   (b) Exactly ONE consumer of the sequence output exists across the entire graph.
-  //       Other sequence ops (SequenceLength, ConcatFromSequence, SequenceInsert, etc.)
-  //       also take seq(tensor(T)) as input; if any of them co-consume the output, fusing
-  //       SequenceConstruct away would leave them with a dangling edge QNN cannot produce.
-  //   (c) That single consumer has op type "SequenceAt" and is a SingleNode unit.
-  const Ort::ConstNode sc_node(&seq_construct_unit.GetNode());
-  const auto sc_outputs = sc_node.GetOutputs();
-  if (sc_outputs.size() != 1) {
-    return nullptr;
-  }
-  const std::string seq_output_name = sc_outputs[0].GetName();
-
-  // (a) Reject if the sequence tensor is itself a graph output.
-  if (qnn_model_wrapper.IsGraphOutput(seq_output_name)) {
-    return nullptr;
-  }
-
-  // (b)+(c) Exactly one consumer, must be SequenceAt.
-  // FindUniqueSequenceConsumer uses raw GetInputs() to bypass GetConsumers()
-  // which silently returns empty for seq(tensor(T)) edges.
-  const OrtNodeUnit* seq_at_unit_ptr =
-      FindUniqueSequenceConsumer(seq_output_name, kOpSequenceAt, node_to_node_unit);
-  if (seq_at_unit_ptr == nullptr) {
-    return nullptr;
-  }
-
-  // Step 3: make sure neither node unit is already claimed by another group.
-  if (node_unit_to_qnn_node_group.count(&seq_construct_unit) != 0 ||
-      node_unit_to_qnn_node_group.count(seq_at_unit_ptr) != 0) {
-    return nullptr;
-  }
+  const SequenceState& sequence = candidate->sequence;
+  const OrtNodeUnit* seq_at_unit_ptr = candidate->terminal_unit;
 
   // Step 4: validate all N element-tensor inputs of SequenceConstruct.
-  const auto& sc_inputs = seq_construct_unit.Inputs();
-  const size_t N = sc_inputs.size();
+  const size_t N = sequence.Length();
   if (N == 0 || N > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
     return nullptr;
   }
 
   // All inputs must have an element type supported by QNN.
   for (size_t i = 0; i < N; ++i) {
-    if (!IsElementTypeSupported(sc_inputs[i].type)) {
+    if (!IsElementTypeSupported(sequence.Element(i).type)) {
       return nullptr;
     }
   }
 
   // All inputs must share the same static shape.
   std::vector<uint32_t> elem_shape;
-  if (!qnn_model_wrapper.GetOnnxShape(sc_inputs[0].shape, elem_shape)) {
+  if (!qnn_model_wrapper.GetOnnxShape(sequence.Element(0).shape, elem_shape)) {
     return nullptr;
   }
   for (size_t i = 1; i < N; ++i) {
     std::vector<uint32_t> shape_i;
-    if (!qnn_model_wrapper.GetOnnxShape(sc_inputs[i].shape, shape_i)) {
+    if (!qnn_model_wrapper.GetOnnxShape(sequence.Element(i).shape, shape_i)) {
       return nullptr;
     }
     if (shape_i != elem_shape) {
@@ -212,7 +133,7 @@ std::unique_ptr<IQnnNodeGroup> SequenceAtFusion::TryFusion(
   }
 
   // Step 6: QNN op validation (CreateOrValidateOnQnn in validate=true mode).
-  auto group = std::make_unique<SequenceAtFusion>(seq_construct_unit, *seq_at_unit_ptr);
+  auto group = std::make_unique<SequenceAtFusion>(std::move(candidate->sequence), *seq_at_unit_ptr);
   if (!group->IsSupported(qnn_model_wrapper, logger).IsOK()) {
     return nullptr;
   }
@@ -223,9 +144,11 @@ std::unique_ptr<IQnnNodeGroup> SequenceAtFusion::TryFusion(
 // Constructor
 // ---------------------------------------------------------------------------
 
-SequenceAtFusion::SequenceAtFusion(const OrtNodeUnit& seq_construct_unit,
+SequenceAtFusion::SequenceAtFusion(SequenceState&& sequence,
                                    const OrtNodeUnit& seq_at_unit)
-    : node_units_{&seq_construct_unit, &seq_at_unit} {}
+    : sequence_(std::move(sequence)), node_units_(sequence_.prefix_units), terminal_unit_(&seq_at_unit) {
+  node_units_.push_back(terminal_unit_);
+}
 
 // ---------------------------------------------------------------------------
 // IQnnNodeGroup interface
@@ -237,32 +160,32 @@ gsl::span<const OrtNodeUnit* const> SequenceAtFusion::GetNodeUnits() const {
 
 const OrtNodeUnit* SequenceAtFusion::GetTargetNodeUnit() const {
   // Wait for all element producers before scheduling the fused SequenceAt output.
-  return node_units_[1];
+  return terminal_unit_;
 }
 
 Ort::Status SequenceAtFusion::IsSupported(QnnModelWrapper& qmw, const Ort::Logger& logger) const {
   ORT_UNUSED_PARAMETER(logger);
-  return ValidateOnQnn(qmw, *node_units_[0], *node_units_[1]);
+  return ValidateOnQnn(qmw, sequence_, *terminal_unit_);
 }
 
 Ort::Status SequenceAtFusion::AddToModelBuilder(QnnModelWrapper& qmw, const Ort::Logger& logger) const {
   ORT_UNUSED_PARAMETER(logger);
-  return CreateOnQnn(qmw, *node_units_[0], *node_units_[1]);
+  return CreateOnQnn(qmw, sequence_, *terminal_unit_);
 }
 
 // QNN Gather uses rank-1 indices; the final Reshape removes the extra leading dimension.
 static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
-                                         const OrtNodeUnit& seq_construct_unit,
+                                         const SequenceState& sequence,
                                          const OrtNodeUnit& seq_at_unit,
                                          bool validate) {
-  const auto& sc_inputs = seq_construct_unit.Inputs();
-  const size_t N = sc_inputs.size();
+  const OrtNodeUnit& seq_construct_unit = sequence.ConstructUnit();
+  const size_t N = sequence.Length();
   RETURN_IF_NOT(N > 0 && N <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
                 "SequenceAtFusion: sequence length is outside the supported int32 range.");
 
   // Retrieve element shape from the first input.
   std::vector<uint32_t> elem_shape;
-  if (!qmw.GetOnnxShape(sc_inputs[0].shape, elem_shape)) {
+  if (!qmw.GetOnnxShape(sequence.Element(0).shape, elem_shape)) {
     return MAKE_EP_FAIL("SequenceAtFusion: cannot get element shape.");
   }
 
@@ -280,7 +203,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
 
   // Retrieve element data type info from first SC input.
   TensorInfo elem_info{};
-  auto elem_info_status = qmw.GetTensorInfo(sc_inputs[0], elem_info);
+  auto elem_info_status = qmw.GetTensorInfo(sequence.Element(0), elem_info);
   if (!elem_info_status.IsOK()) return elem_info_status;
 
   // Unique name base derived from SequenceConstruct.
@@ -290,15 +213,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
   RETURN_IF_ERROR(GetNormalizedPosition(qmw, pos_input, N, normalized_position));
 
   // Step 1: Register each element-tensor input as a QNN tensor.
-  for (size_t i = 0; i < N; ++i) {
-    if (!qmw.IsQnnTensorWrapperExist(sc_inputs[i].name)) {
-      QnnTensorWrapper elem_tensor;
-      auto s = qmw.MakeTensorWrapper(sc_inputs[i], elem_tensor);
-      if (!s.IsOK()) return s;
-      RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(elem_tensor)),
-                    "SequenceAtFusion: failed to add element tensor.");
-    }
-  }
+  RETURN_IF_ERROR(RegisterSequenceInputs(qmw, sequence, "SequenceAtFusion: failed to add element tensor."));
 
   const std::string pos32_name = base + "_pos_normalized";
   if (!qmw.IsQnnTensorWrapperExist(pos32_name)) {
@@ -322,7 +237,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
     const std::string reshape_out_name = base + "_seq_reshape_" + std::to_string(i);
     if (!qmw.IsQnnTensorWrapperExist(reshape_out_name)) {
       TensorInfo elem_info_i{};
-      RETURN_IF_ERROR(qmw.GetTensorInfo(sc_inputs[i], elem_info_i));
+      RETURN_IF_ERROR(qmw.GetTensorInfo(sequence.Element(i), elem_info_i));
       QnnTensorWrapper tw(reshape_out_name, QNN_TENSOR_TYPE_NATIVE,
                           elem_info_i.qnn_data_type, elem_info_i.quant_param.Copy(),
                           std::vector<uint32_t>(reshaped_shape));
@@ -333,7 +248,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
         qmw.CreateQnnNode(
             utils::UniqueNameGenerator().New(base + "_reshape_" + std::to_string(i), QNN_OP_RESHAPE),
             QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_RESHAPE,
-            {sc_inputs[i].name}, {reshape_out_name}, {}, validate),
+            {sequence.Element(i).name}, {reshape_out_name}, {}, validate),
         ("SequenceAtFusion: failed to create Reshape node for input " + std::to_string(i)).c_str());
     reshape_names.push_back(reshape_out_name);
   }
@@ -378,7 +293,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
 
   if (!qmw.IsQnnTensorWrapperExist(gather_out_name)) {
     TensorInfo gather_out_info{};
-    auto s = qmw.GetTensorInfo(sc_inputs[0], gather_out_info);
+    auto s = qmw.GetTensorInfo(sequence.Element(0), gather_out_info);
     if (!s.IsOK()) return s;
     QnnTensorWrapper gather_tw(gather_out_name, QNN_TENSOR_TYPE_NATIVE,
                                gather_out_info.qnn_data_type, gather_out_info.quant_param.Copy(),
@@ -407,8 +322,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
   // Reshape [1, d0..dk] -> [d0..dk] to produce the registered SequenceAt output.
   // Use elem_info/elem_shape
   // from the SequenceConstruct inputs instead (validated homogeneous above).
-  const bool is_graph_output = qmw.IsGraphOutput(final_output.name);
-  Qnn_TensorType_t out_type = is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
+  const Qnn_TensorType_t out_type = GetSequenceOutputTensorType(qmw, final_output.name);
   if (!qmw.IsQnnTensorWrapperExist(final_output.name)) {
     QnnTensorWrapper out_tw(final_output.name, out_type,
                             elem_info.qnn_data_type, elem_info.quant_param.Copy(),

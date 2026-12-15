@@ -3,12 +3,13 @@
 
 #pragma once
 
-#include <array>
 #include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
+#include "core/providers/qnn/builder/qnn_node_group/sequence_utils.h"
 #include "core/providers/qnn/ort_api.h"
 
 namespace onnxruntime {
@@ -66,7 +67,7 @@ class QnnModelWrapper;
 /// </summary>
 class SequenceLengthFusion : public IQnnNodeGroup {
  public:
-  SequenceLengthFusion(const OrtNodeUnit& seq_construct_unit,
+  SequenceLengthFusion(SequenceState&& sequence,
                        const OrtNodeUnit& seq_length_unit);
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(SequenceLengthFusion);
 
@@ -84,7 +85,9 @@ class SequenceLengthFusion : public IQnnNodeGroup {
       const Ort::Logger& logger);
 
  private:
-  std::array<const OrtNodeUnit*, 2> node_units_;  // [0] = SequenceConstruct, [1] = SequenceLength
+  SequenceState sequence_;
+  std::vector<const OrtNodeUnit*> node_units_;
+  const OrtNodeUnit* terminal_unit_;
 };
 
 }  // namespace qnn

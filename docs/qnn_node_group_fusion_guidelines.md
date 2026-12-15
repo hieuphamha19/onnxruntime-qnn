@@ -108,7 +108,7 @@ Every helper takes both maps and refuses a neighbor already in `qnn_node_group_m
 | `GetOnlyChildOfOutput` | Downstream walk keyed on a specific output IODef (no `SingleNode` check). |
 | `GetReduceAxes`, `GetInitializerDataAsInt64` | Read constant attrs/initializers. |
 
-For sequence edges, use [onnxruntime/core/providers/qnn/builder/qnn_node_group/utils.cc:FindUniqueSequenceConsumer](../onnxruntime/core/providers/qnn/builder/qnn_node_group/utils.cc). It counts all raw-node consumers before filtering by op type or NodeUnit kind, so an unexpected or QDQ-wrapped consumer cannot disappear from the fan-out check. Separately reject an exposed sequence graph output and check each claimed NodeUnit against the ownership map.
+For sequence edges, use [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc:FindUniqueSequenceConsumer](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc). It counts all raw-node consumers before filtering by op type or NodeUnit kind, so an unexpected or QDQ-wrapped consumer cannot disappear from the fan-out check. Separately reject an exposed sequence graph output and check each claimed NodeUnit against the ownership map.
 
 ### Representative examples (copy these)
 
@@ -157,7 +157,7 @@ This is supported for fusions: [onnxruntime/core/providers/qnn/builder/qnn_model
 
 ### SequenceAt position checks
 
-SequenceAt currently supports constant scalar INT32/INT64 positions in the fused path. Check the original value in INT64 against `[-N, N-1]`, normalize valid negatives, then narrow; also prove the sequence length fits the target index type. See [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc:GetNormalizedPosition](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc).
+SequenceAt currently supports constant scalar INT32/INT64 positions in the fused path. Check the original value in INT64 against `[-N, N-1]`, normalize valid negatives, then narrow; also prove the sequence length fits the target index type. See [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc:GetNormalizedPosition](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc).
 
 Initializer presence is insufficient: [onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.h:QnnModelWrapper::IsConstantInput](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.h) queries ORT's constant-initializer predicate, excluding overridable defaults. Cast and negative-index normalization do not prove bounds. Without a runtime guard, this fusion declines dynamic/computed positions for CPU checking; it must not clamp them or assume Gather rejects every invalid index. This restriction is specific to SequenceAt, not a blanket policy for other index operators. Document fallback requirements when changing supported cases.
 
