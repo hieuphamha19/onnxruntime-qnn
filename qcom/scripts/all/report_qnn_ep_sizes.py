@@ -104,6 +104,38 @@ def build_history(report: dict, baseline: dict | None) -> list[dict]:
     return [daily[run_date] for run_date in sorted(daily)]
 
 
+def select_baseline(report: dict, candidates: list[dict]) -> dict | None:
+    current_date = date.fromisoformat(report["date"])
+    eligible = []
+    for candidate in candidates:
+        run_date = snapshot_date(candidate)
+        if candidate["ref"] != report["ref"] or run_date is None or run_date > current_date:
+            continue
+        history = build_history(report, candidate)
+        if len(history) > 1:
+            eligible.append((history[-2]["date"], run_date, candidate["qa_tag"], candidate))
+    return max(eligible, key=lambda entry: entry[:3])[3] if eligible else None
+
+
+def compare_sizes(report: dict, baseline: dict | None, growth_limit_mb: float) -> list[dict]:
+    previous_sizes = snapshot_sizes(baseline) if baseline is not None else {}
+    comparisons = []
+    for row in report["sizes"]:
+        previous = previous_sizes.get(row["platform"])
+        delta = row["size_bytes"] - previous if previous is not None else None
+        comparisons.append(
+            {
+                "platform": row["platform"],
+                "size_bytes": row["size_bytes"],
+                "previous_size_bytes": previous,
+                "change_bytes": delta,
+                "change_percent": delta / previous * 100 if previous is not None else None,
+                "above_limit": delta is not None and delta > growth_limit_mb * 1_000_000,
+            }
+        )
+    return comparisons
+
+
 def history_rows(history: list[dict]) -> list[list[str]]:
     rows = []
     first_sizes = {}
@@ -223,14 +255,14 @@ def trend_svg(history: list[dict], growth: bool) -> str:
 
 def format_html(report: dict) -> str:
     history = report["history"]
-    current = snapshot_sizes(history[-1])
-    previous = snapshot_sizes(history[-2]) if len(history) > 1 else {}
+    comparisons = {row["platform"]: row for row in report["comparisons"]}
     cards = []
     legend = []
     for platform, label, color in zip(PLATFORMS, HISTORY_HEADERS[1:], CHART_COLORS, strict=True):
-        size = current.get(platform)
-        delta = size - previous[platform] if size is not None and platform in previous else None
-        flagged = delta is not None and delta > report["growth_limit_mb"] * 1_000_000
+        comparison = comparisons.get(platform, {})
+        size = comparison.get("size_bytes")
+        delta = comparison.get("change_bytes")
+        flagged = comparison.get("above_limit", False)
         change = f"{delta / 1_000_000:+.3f} MB vs previous date" if delta is not None else "No previous measurement"
         cards.append(
             f'<article class="card {"alert-card" if flagged else ""}"><h2>{label}</h2><strong>{size / 1_000_000:.3f} MB</strong><p>{change}{" · ABOVE LIMIT" if flagged else ""}</p></article>'
@@ -248,6 +280,10 @@ def format_html(report: dict) -> str:
         if alerts
         else "No platforms above the daily growth limit"
     )
+    if report["comparison_status"] == "unavailable":
+        status = "Comparison unavailable — no eligible previous measurement"
+    elif report["comparison_status"] == "partial":
+        status += " · Comparison incomplete: some platforms have no previous measurement"
     template = Template(Path(__file__).with_name("qnn_ep_sizes.html").read_text(encoding="utf-8"))
     return template.substitute(
         date=escape(report["date"]),
@@ -256,7 +292,8 @@ def format_html(report: dict) -> str:
         version=escape(report["ep_version"]),
         limit=f"{report['growth_limit_mb']:g}",
         status=escape(status),
-        status_class="warning" if alerts else "healthy",
+        status_class="warning" if alerts or report["comparison_status"] != "available" else "healthy",
+        baseline=escape(report["baseline_qa_tag"] or "unavailable"),
         alerts="".join(f"<li>{escape(alert)}</li>" for alert in alerts),
         cards="".join(cards),
         legend="".join(legend),
@@ -270,8 +307,6 @@ def format_html(report: dict) -> str:
 
 
 def format_summary(report: dict, baseline: dict | None, growth_limit_mb: float = 0.5) -> tuple[str, list[str]]:
-    previous_sizes = snapshot_sizes(baseline) if baseline is not None else {}
-
     lines = [
         "## Nightly QNN EP binary sizes",
         "",
@@ -285,14 +320,14 @@ def format_summary(report: dict, baseline: dict | None, growth_limit_mb: float =
         "|---|---:|---:|---:|---:|---:|",
     ]
     alerts = []
-    for row in report["sizes"]:
+    for row in compare_sizes(report, baseline, growth_limit_mb):
         size = row["size_bytes"]
-        previous = previous_sizes.get(row["platform"])
+        previous = row["previous_size_bytes"]
         comparison = "N/A | N/A | N/A"
         if previous is not None:
-            delta = size - previous
-            comparison = f"{previous / 1_000_000:.3f} | {delta:+,} | {delta / previous * 100:+.2f}%"
-            if delta > growth_limit_mb * 1_000_000:
+            delta = row["change_bytes"]
+            comparison = f"{previous / 1_000_000:.3f} | {delta:+,} | {row['change_percent']:+.2f}%"
+            if row["above_limit"]:
                 alerts.append(
                     f"{row['platform']}: increased by {delta:,} bytes ({delta / 1_000_000:.6f} MB), "
                     f"exceeding the {growth_limit_mb:g} MB limit."
@@ -307,7 +342,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, default=Path("build"))
     parser.add_argument("--qa-tag", required=True)
-    parser.add_argument("--baseline", type=Path)
+    baseline_inputs = parser.add_mutually_exclusive_group()
+    baseline_inputs.add_argument("--baseline", type=Path)
+    baseline_inputs.add_argument("--baseline-dir", type=Path, help="Retained snapshots downloaded from Artifactory")
     parser.add_argument("--growth-limit-mb", type=float, default=0.5)
     args = parser.parse_args()
     if not math.isfinite(args.growth_limit_mb) or args.growth_limit_mb < 0:
@@ -321,14 +358,30 @@ def main() -> None:
         "sizes": collect_sizes(args.build_dir),
     }
     report["date"] = (snapshot_date(report) or datetime.now(timezone.utc).date()).isoformat()
-    baseline = json.loads(args.baseline.read_text()) if args.baseline else None
-    if baseline is not None and baseline["ref"] != report["ref"]:
-        print("::warning::Previous snapshot is from a different ref; reporting absolute sizes only.")
-        baseline = None
+    candidates = []
+    if args.baseline:
+        candidates.append(json.loads(args.baseline.read_text(encoding="utf-8")))
+    elif args.baseline_dir:
+        for path in sorted(args.baseline_dir.rglob("qnn-ep-sizes.json")):
+            try:
+                candidate = json.loads(path.read_text(encoding="utf-8"))
+                # Validate each retained snapshot independently so one bad upload cannot hide older reports.
+                select_baseline(report, [candidate])
+                candidates.append(candidate)
+            except (KeyError, TypeError, ValueError) as error:
+                print(f"::warning::Ignoring invalid size snapshot {path.name}: {error}")
+    baseline = select_baseline(report, candidates)
     report["history"] = build_history(report, baseline)
-    if baseline is not None and snapshot_date(baseline) is not None:
-        baseline = report["history"][-2] if len(report["history"]) > 1 else None
+    baseline = report["history"][-2] if len(report["history"]) > 1 else None
     summary, alerts = format_summary(report, baseline, args.growth_limit_mb)
+    report["comparisons"] = compare_sizes(report, baseline, args.growth_limit_mb)
+    compared = sum(row["previous_size_bytes"] is not None for row in report["comparisons"])
+    report["comparison_status"] = (
+        "available" if compared == len(report["sizes"]) else "partial" if compared else "unavailable"
+    )
+    summary += f"\nComparison status: **{report['comparison_status']}**.\n"
+    if report["comparison_status"] != "available":
+        print("::warning::Size growth comparison is unavailable or incomplete; N/A platforms have not been checked.")
     summary += "\n" + format_history(report["history"])
     report["baseline_qa_tag"] = baseline["qa_tag"] if baseline else None
     report["growth_limit_mb"] = args.growth_limit_mb
@@ -342,6 +395,7 @@ def main() -> None:
     if output_path := os.environ.get("GITHUB_OUTPUT"):
         with Path(output_path).open("a", encoding="utf-8") as output:
             output.write(f"size_threshold_exceeded={str(bool(alerts)).lower()}\n")
+            output.write(f"comparison_status={report['comparison_status']}\n")
     for alert in alerts:
         print(f"::warning::{alert}")
     print(summary)

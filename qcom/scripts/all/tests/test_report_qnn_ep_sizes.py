@@ -16,9 +16,11 @@ from report_qnn_ep_sizes import (
     PLATFORMS,
     build_history,
     collect_sizes,
+    compare_sizes,
     format_history,
     format_html,
     format_summary,
+    select_baseline,
     trend_svg,
 )
 
@@ -111,7 +113,7 @@ def test_cli_writes_snapshots_and_job_summary(packages, monkeypatch, same_ref):
     baseline_path.write_text(
         json.dumps(
             {
-                "qa_tag": "nightly-previous",
+                "qa_tag": "nightly-2026-11-17-previous",
                 "ref": "refs/heads/main" if same_ref else "refs/heads/other",
                 "sizes": [{"platform": platform, "size_bytes": 800} for platform in PLATFORMS],
             }
@@ -125,7 +127,7 @@ def test_cli_writes_snapshots_and_job_summary(packages, monkeypatch, same_ref):
             "--build-dir",
             str(packages),
             "--qa-tag",
-            "nightly-current",
+            "nightly-2026-11-18-current",
             *(["--baseline", str(baseline_path)] if same_ref is not None else []),
         ],
         check=True,
@@ -134,17 +136,20 @@ def test_cli_writes_snapshots_and_job_summary(packages, monkeypatch, same_ref):
     )
     report = json.loads((packages / "qnn-ep-sizes.json").read_text())
     assert report["commit_sha"] == "abc123"
-    assert report["baseline_qa_tag"] == ("nightly-previous" if same_ref else None)
+    assert report["baseline_qa_tag"] == ("nightly-2026-11-17-previous" if same_ref else None)
     assert len(report["sizes"]) == 6
-    assert len(report["history"]) == 1
-    assert report["history"][0]["date"] == report["date"]
+    assert len(report["history"]) == (2 if same_ref else 1)
+    assert report["history"][-1]["date"] == report["date"]
     assert "QNN EP size history" in (packages / "qnn-ep-sizes.md").read_text()
     summary = (packages / "qnn-ep-sizes.md").read_text()
     assert ("+200 | +25.00%" in summary) == bool(same_ref)
     assert summary_path.read_text() == "Existing summary\n" + summary
-    assert output_path.read_text() == "size_threshold_exceeded=false\n"
+    status = "available" if same_ref else "unavailable"
+    assert report["comparison_status"] == status
+    assert output_path.read_text() == f"size_threshold_exceeded=false\ncomparison_status={status}\n"
     html = (packages / "qnn-ep-sizes.html").read_text(encoding="utf-8")
-    assert "No platforms above the daily growth limit" in html
+    assert ("No platforms above the daily growth limit" if same_ref else "Comparison unavailable") in html
+    assert ('class="status healthy"' in html) == bool(same_ref)
     assert html.count("<svg ") == 2
 
 
@@ -171,7 +176,7 @@ def test_cli_alerts_save_reports_and_output_without_failing(packages, monkeypatc
     baseline.write_text(
         json.dumps(
             {
-                "qa_tag": "nightly-previous",
+                "qa_tag": "nightly-2026-11-17-previous",
                 "ref": "refs/heads/main",
                 "sizes": [{"platform": platform, "size_bytes": 800} for platform in PLATFORMS],
             }
@@ -185,7 +190,7 @@ def test_cli_alerts_save_reports_and_output_without_failing(packages, monkeypatc
             "--build-dir",
             str(packages),
             "--qa-tag",
-            "nightly-current",
+            "nightly-2026-11-18-current",
             "--baseline",
             str(baseline),
             "--growth-limit-mb",
@@ -200,8 +205,11 @@ def test_cli_alerts_save_reports_and_output_without_failing(packages, monkeypatc
     assert len(report["alerts"]) == 6
     assert result.stdout.count("::warning::") == 6
     assert "### Size growth alerts" in (packages / "qnn-ep-sizes.md").read_text()
-    assert output_path.read_text() == "size_threshold_exceeded=true\n"
-    assert "6 platforms above" in (packages / "qnn-ep-sizes.html").read_text(encoding="utf-8")
+    assert output_path.read_text() == "size_threshold_exceeded=true\ncomparison_status=available\n"
+    html = (packages / "qnn-ep-sizes.html").read_text(encoding="utf-8")
+    assert "6 platforms above" in html
+    assert html.count('class="card alert-card"') == 6
+    assert "No previous measurement" not in html
 
 
 @pytest.mark.parametrize("limit", ["-1", "nan", "inf"])
@@ -333,6 +341,9 @@ def test_html_escapes_metadata_and_shares_history_table_values():
     first = history_snapshot("2026-11-16")
     last = history_snapshot("2026-11-18", size=1600000)
     report = {**last, "history": [first, last], "growth_limit_mb": 0.5, "alerts": ['<script>alert("x")</script>']}
+    report["comparisons"] = compare_sizes(report, first, 0.5)
+    report["comparison_status"] = "available"
+    report["baseline_qa_tag"] = first["qa_tag"]
     report["qa_tag"] = '<img src=x onerror="alert(1)">'
     document = format_html(report)
     assert "<script>" not in document
@@ -343,3 +354,104 @@ def test_html_escapes_metadata_and_shares_history_table_values():
     assert 'class="card alert-card"' in document
     assert "http://" not in document and "https://" not in document
     assert "$growth_chart" not in document
+
+
+def test_select_baseline_uses_latest_eligible_comparison_date():
+    current = history_snapshot("2026-11-18")
+    older = history_snapshot("2026-11-16")
+    latest = history_snapshot("2026-11-17")
+    future = history_snapshot("2026-11-19")
+    other_ref = history_snapshot("2026-11-17", ref="refs/heads/other")
+    undated = {**latest, "qa_tag": "nightly-previous"}
+    del undated["date"]
+    assert select_baseline(current, [future, other_ref, undated, older, latest]) is latest
+    same_day = history_snapshot("2026-11-18")
+    assert select_baseline(current, [same_day, latest]) is latest
+    same_day["history"] = [latest]
+    assert select_baseline(current, [older, same_day]) is same_day
+    assert select_baseline(current, [future, other_ref, undated]) is None
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_cli_retained_snapshots_fall_back_and_share_comparison_results(packages, monkeypatch, partial):
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    retained = packages / "retained"
+    latest = history_snapshot("2026-11-17", size=800)
+    if partial:
+        latest["sizes"] = latest["sizes"][:1]
+    candidates = [
+        latest,
+        history_snapshot("2026-11-16", size=999),
+        history_snapshot("2026-11-19", size=999),
+        history_snapshot("2026-11-17", ref="refs/heads/other"),
+        {"date": "2026-11-17", "ref": "refs/heads/main", "qa_tag": "broken", "sizes": []},
+    ]
+    candidates[-1]["sizes"] = [{"platform": "windows-arm64", "size_bytes": 0}]
+    for index, candidate in enumerate(candidates):
+        folder = retained / str(index)
+        folder.mkdir(parents=True)
+        (folder / "qnn-ep-sizes.json").write_text(json.dumps(candidate))
+    invalid = retained / "invalid"
+    invalid.mkdir()
+    (invalid / "qnn-ep-sizes.json").write_text("not json")
+    script = Path(__file__).resolve().parents[1] / "report_qnn_ep_sizes.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--build-dir",
+            str(packages),
+            "--qa-tag",
+            "nightly-2026-11-18-current",
+            "--baseline-dir",
+            str(retained),
+            "--growth-limit-mb",
+            "0.000199",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads((packages / "qnn-ep-sizes.json").read_text())
+    assert report["baseline_qa_tag"] == latest["qa_tag"]
+    assert report["comparison_status"] == ("partial" if partial else "available")
+    expected_alerts = 1 if partial else 6
+    assert len(report["alerts"]) == expected_alerts
+    html = (packages / "qnn-ep-sizes.html").read_text(encoding="utf-8")
+    assert html.count('class="card alert-card"') == expected_alerts
+    assert ("Comparison incomplete" in html) == partial
+    assert "Ignoring invalid size snapshot" in result.stdout
+
+
+def test_cli_undated_baseline_is_consistently_unavailable(packages, monkeypatch):
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    baseline = packages / "previous.json"
+    snapshot = history_snapshot("2026-11-17", size=1)
+    del snapshot["date"]
+    snapshot["qa_tag"] = "nightly-previous"
+    baseline.write_text(json.dumps(snapshot))
+    script = Path(__file__).resolve().parents[1] / "report_qnn_ep_sizes.py"
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--build-dir",
+            str(packages),
+            "--qa-tag",
+            "nightly-2026-11-18-current",
+            "--baseline",
+            str(baseline),
+            "--growth-limit-mb",
+            "0",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    report = json.loads((packages / "qnn-ep-sizes.json").read_text())
+    assert report["comparison_status"] == "unavailable"
+    assert report["baseline_qa_tag"] is None
+    assert not report["alerts"]
+    html = (packages / "qnn-ep-sizes.html").read_text(encoding="utf-8")
+    assert "Comparison unavailable" in html
+    assert html.count("No previous measurement") == 6
+    assert "unavailable" in (packages / "qnn-ep-sizes.md").read_text()
