@@ -12,7 +12,7 @@ on:
   workflow_call:
     inputs: &common_inputs
       nightly_build:
-        description: "If true, include a verbose version string in wheel file names."
+        description: "Use nightly package versioning and generate size reports for scheduled or manual runs."
         type: boolean
         default: true
       skip_publish_qa:
@@ -454,7 +454,7 @@ jobs:
 
       - name: Report nightly QNN EP binary sizes
         id: size_report
-        if: github.event_name == 'schedule' && inputs.nightly_build
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && inputs.nightly_build
         env:
           SIZE_GROWTH_LIMIT_MB: ${{ inputs.qnn_ep_size_growth_limit_mb }}
         run: |
