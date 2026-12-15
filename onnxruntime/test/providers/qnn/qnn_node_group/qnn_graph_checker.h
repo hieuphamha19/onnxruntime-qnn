@@ -88,12 +88,13 @@ void AssertReductionInQnnGraph(const std::filesystem::path& dump_dir,
                                size_t expected_count,
                                uint32_t rank);
 
-// Checks all outputs of the requested op and datatype, including cases expecting no matching nodes.
+// Checks output shapes and optional tensor role for the requested op and datatype, including zero matches.
 void AssertOpOutputShapesInQnnGraph(const std::filesystem::path& dump_dir,
                                     const std::string& op,
                                     uint32_t data_type,
                                     const std::vector<uint32_t>& expected_dims,
-                                    size_t expected_count);
+                                    size_t expected_count,
+                                    std::optional<uint32_t> expected_tensor_type = std::nullopt);
 
 }  // namespace test
 }  // namespace onnxruntime

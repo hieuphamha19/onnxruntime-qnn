@@ -791,12 +791,15 @@ class QnnUnit_SequenceLengthFusionValidationTest : public QnnUnit_NodeGroupTest,
   void CheckValidationConfiguration() {
     const auto& test_case = GetParam();
     const auto dtype = test_case.fp16 ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_FLOAT_32;
-    const std::vector<std::string> expected_types = test_case.element_count == 1
-                                                        ? std::vector<std::string>{QNN_OP_REDUCE_SUM, QNN_OP_RESHAPE, QNN_OP_ELEMENT_WISE_MULTIPLY,
-                                                                                   QNN_OP_CAST, QNN_OP_ELEMENT_WISE_ADD}
-                                                        : std::vector<std::string>{QNN_OP_REDUCE_SUM, QNN_OP_REDUCE_SUM, QNN_OP_ELEMENT_WISE_ADD,
-                                                                                   QNN_OP_REDUCE_SUM, QNN_OP_ELEMENT_WISE_ADD, QNN_OP_RESHAPE,
-                                                                                   QNN_OP_ELEMENT_WISE_MULTIPLY, QNN_OP_CAST, QNN_OP_ELEMENT_WISE_ADD};
+    std::vector<std::string> expected_types =
+        test_case.element_count == 1
+            ? std::vector<std::string>{QNN_OP_REDUCE_SUM, QNN_OP_RESHAPE, QNN_OP_ELEMENT_WISE_MULTIPLY,
+                                       QNN_OP_CAST, QNN_OP_ELEMENT_WISE_ADD}
+            : std::vector<std::string>{QNN_OP_REDUCE_SUM, QNN_OP_REDUCE_SUM, QNN_OP_ELEMENT_WISE_ADD,
+                                       QNN_OP_REDUCE_SUM, QNN_OP_ELEMENT_WISE_ADD, QNN_OP_RESHAPE,
+                                       QNN_OP_ELEMENT_WISE_MULTIPLY, QNN_OP_CAST, QNN_OP_ELEMENT_WISE_ADD};
+    const size_t final_add_index = expected_types.size() - 1;
+    if (test_case.graph_output) expected_types.push_back(QNN_OP_CAST);
     const auto& operations = sequence_length_validation_state.validated;
     ASSERT_EQ(operations.size(), test_case.reject_operation ? test_case.reject_operation : expected_types.size());
     size_t element = 0;
@@ -805,10 +808,12 @@ class QnnUnit_SequenceLengthFusionValidationTest : public QnnUnit_NodeGroupTest,
       SCOPED_TRACE(i);
       EXPECT_EQ(op.type, expected_types[i]);
       ASSERT_EQ(op.outputs.size(), 1u);
-      const bool final_add = i + 1 == expected_types.size();
+      const bool final_add = i == final_add_index;
+      const bool output_cast = test_case.graph_output && i == final_add_index + 1;
       EXPECT_EQ(op.outputs[0].type,
-                final_add && test_case.graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE);
-      EXPECT_EQ(op.outputs[0].data_type, final_add || op.type == QNN_OP_CAST ? QNN_DATATYPE_INT_64 : dtype);
+                output_cast ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE);
+      const auto native_output_dtype = final_add || op.type == QNN_OP_CAST ? QNN_DATATYPE_INT_32 : dtype;
+      EXPECT_EQ(op.outputs[0].data_type, output_cast ? QNN_DATATYPE_INT_64 : native_output_dtype);
       const bool reduction = op.type == QNN_OP_REDUCE_SUM;
       const bool accumulation = op.type == QNN_OP_ELEMENT_WISE_ADD && !final_add;
       EXPECT_EQ(op.outputs[0].dims, reduction || accumulation ? (std::vector<uint32_t>{1, 1})
@@ -832,7 +837,7 @@ class QnnUnit_SequenceLengthFusionValidationTest : public QnnUnit_NodeGroupTest,
         ++element;
       } else {
         EXPECT_EQ(op.inputs[0].type, QNN_TENSOR_TYPE_NATIVE);
-        EXPECT_EQ(op.inputs[0].data_type, final_add ? QNN_DATATYPE_INT_64 : dtype);
+        EXPECT_EQ(op.inputs[0].data_type, final_add || output_cast ? QNN_DATATYPE_INT_32 : dtype);
         EXPECT_EQ(op.inputs[0].dims, accumulation || op.type == QNN_OP_RESHAPE
                                          ? (std::vector<uint32_t>{1, 1})
                                          : (std::vector<uint32_t>{1}));
@@ -845,12 +850,12 @@ class QnnUnit_SequenceLengthFusionValidationTest : public QnnUnit_NodeGroupTest,
           EXPECT_EQ(op.inputs[1].data, (std::vector<uint8_t>(test_case.fp16 ? 2 : 4, 0)));
         } else if (final_add) {
           EXPECT_EQ(op.inputs[1].type, QNN_TENSOR_TYPE_STATIC);
-          EXPECT_EQ(op.inputs[1].data_type, QNN_DATATYPE_INT_64);
+          EXPECT_EQ(op.inputs[1].data_type, QNN_DATATYPE_INT_32);
           EXPECT_EQ(op.inputs[1].dims, (std::vector<uint32_t>{1}));
-          ASSERT_EQ(op.inputs[1].data.size(), sizeof(int64_t));
-          int64_t length = 0;
+          ASSERT_EQ(op.inputs[1].data.size(), sizeof(int32_t));
+          int32_t length = 0;
           std::memcpy(&length, op.inputs[1].data.data(), sizeof(length));
-          EXPECT_EQ(length, static_cast<int64_t>(test_case.element_count));
+          EXPECT_EQ(length, static_cast<int32_t>(test_case.element_count));
         }
       }
     }
@@ -966,6 +971,7 @@ INSTANTIATE_TEST_SUITE_P(
                       SequenceLengthValidationCase{"RejectMultiply", 7},
                       SequenceLengthValidationCase{"RejectCast", 8},
                       SequenceLengthValidationCase{"RejectOutputAdd", 9},
+                      SequenceLengthValidationCase{"RejectOutputCast", 10},
                       SequenceLengthValidationCase{"Accepted"},
                       SequenceLengthValidationCase{"AcceptedSingleElement", 0, 1},
                       SequenceLengthValidationCase{"AcceptedFp16", 0, 3, true},

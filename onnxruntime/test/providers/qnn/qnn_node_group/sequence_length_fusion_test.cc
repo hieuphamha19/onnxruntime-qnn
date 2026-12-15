@@ -87,7 +87,7 @@ static void RunSequenceLengthModel(const GetTestModelFn& build_model,
 }
 
 static void CheckSequenceLengthGraph(const std::filesystem::path& directory,
-                                     size_t count, uint32_t rank, uint32_t element_type) {
+                                     size_t count, uint32_t rank, uint32_t element_type, bool graph_output = true) {
   AssertReductionInQnnGraph(directory, "ReduceSum", count, rank);
   AssertOpOutputShapesInQnnGraph(directory, "ReduceSum", element_type,
                                  std::vector<uint32_t>(rank, 1u), count);
@@ -95,8 +95,12 @@ static void CheckSequenceLengthGraph(const std::filesystem::path& directory,
                                  std::vector<uint32_t>(rank, 1u), count - 1);
   AssertOpOutputShapesInQnnGraph(directory, "Reshape", element_type, {1u}, 1);
   AssertOpOutputShapesInQnnGraph(directory, "ElementWiseMultiply", element_type, {1u}, 1);
-  AssertOpOutputShapesInQnnGraph(directory, "Cast", QNN_DATATYPE_INT_64, {1u}, 1);
-  AssertOpOutputShapesInQnnGraph(directory, "ElementWiseAdd", QNN_DATATYPE_INT_64, {1u}, 1);
+  AssertOpOutputShapesInQnnGraph(directory, "Cast", QNN_DATATYPE_INT_32, {1u}, 1, QNN_TENSOR_TYPE_NATIVE);
+  AssertOpOutputShapesInQnnGraph(directory, "ElementWiseAdd", QNN_DATATYPE_INT_32, {1u}, 1, QNN_TENSOR_TYPE_NATIVE);
+  AssertOpOutputShapesInQnnGraph(directory, "Cast", QNN_DATATYPE_INT_64, {1u}, graph_output ? 1 : 0,
+                                 QNN_TENSOR_TYPE_APP_READ);
+  AssertOpOutputInQnnGraph(directory, graph_output ? "Cast" : "ElementWiseAdd",
+                           graph_output ? QNN_DATATYPE_INT_64 : QNN_DATATYPE_INT_32, std::nullopt, "length");
   AssertTensorShapeInQnnGraph(directory, "length", {1u});
 }
 
@@ -213,9 +217,9 @@ static void CheckSequenceLengthUncertainShapes(const ProviderOptions& options) {
 
 // Basic case: N=3, float32 elements of shape [2,4].
 //
-// Emitted fusion (new ReduceSum-based design, 2N+3 = 9 nodes):
+// Emitted fusion (new ReduceSum-based design, 2N+4 = 10 nodes):
 //   ReduceSum × 3, EWAdd × 3 (2 chain + 1 final), Reshape × 1,
-//   ElementWiseMultiply × 1, Cast × 1.
+//   ElementWiseMultiply x 1, Cast x 2.
 TEST_F(QnnHTPBackendTests, SequenceLengthFusion_N3) {
   const std::filesystem::path json_dir = "SequenceLengthFusion_N3";
   std::filesystem::remove_all(json_dir);
@@ -233,7 +237,7 @@ TEST_F(QnnHTPBackendTests, SequenceLengthFusion_N3) {
   AssertOpInQnnGraph(json_dir, "ElementWiseAdd", 3);       // N-1 chain + 1 final (0+N=N)
   AssertOpInQnnGraph(json_dir, "Reshape", 1);              // {1,...,1} → {1}
   AssertOpInQnnGraph(json_dir, "ElementWiseMultiply", 1);  // zero mask
-  AssertOpInQnnGraph(json_dir, "Cast", 1);                 // float → int64
+  AssertOpInQnnGraph(json_dir, "Cast", 2);                 // float -> int32 -> int64
   // QNN registers the output as {1} (HTP rejects rank-0 tensors); ORT's buffer
   // copy is correct because both {} and {1} are 8 bytes for int64.
   AssertTensorShapeInQnnGraph(json_dir, "length", {1u});
@@ -243,7 +247,7 @@ TEST_F(QnnHTPBackendTests, SequenceLengthFusion_N3) {
 // Edge case: N=1.
 //
 // No EWAdd chain step (N-1=0), but the final EWAdd(0, N) is still present.
-// Total: 1+0+1+1+1+1 = 5 QNN nodes.
+// Total: 1+0+1+1+1+1+1 = 6 QNN nodes.
 TEST_F(QnnHTPBackendTests, SequenceLengthFusion_N1) {
   const std::filesystem::path json_dir = "SequenceLengthFusion_N1";
   std::filesystem::remove_all(json_dir);
@@ -261,7 +265,7 @@ TEST_F(QnnHTPBackendTests, SequenceLengthFusion_N1) {
   AssertOpInQnnGraph(json_dir, "ElementWiseAdd", 1);       // final only (no chain)
   AssertOpInQnnGraph(json_dir, "Reshape", 1);              // {1} → {1}
   AssertOpInQnnGraph(json_dir, "ElementWiseMultiply", 1);  // zero mask
-  AssertOpInQnnGraph(json_dir, "Cast", 1);                 // float → int64
+  AssertOpInQnnGraph(json_dir, "Cast", 2);                 // float -> int32 -> int64
   CheckSequenceLengthGraph(json_dir, 1, 1, QNN_DATATYPE_FLOAT_32);
 }
 
@@ -283,7 +287,7 @@ TEST_F(QnnHTPBackendTests, SequenceLengthFusion_N5) {
   AssertOpInQnnGraph(json_dir, "ElementWiseAdd", 5);       // N-1=4 chain + 1 final
   AssertOpInQnnGraph(json_dir, "Reshape", 1);              // {1,...,1} → {1}
   AssertOpInQnnGraph(json_dir, "ElementWiseMultiply", 1);  // zero mask
-  AssertOpInQnnGraph(json_dir, "Cast", 1);                 // float → int64
+  AssertOpInQnnGraph(json_dir, "Cast", 2);                 // float -> int32 -> int64
   CheckSequenceLengthGraph(json_dir, 5, 3, QNN_DATATYPE_FLOAT_32);
 }
 
@@ -319,13 +323,14 @@ TEST_F(QnnHTPBackendTests, SequenceLengthFusion_LengthFeedsOtherOp) {
 
   // Verify structure: fusion's EWAdd produces length (NATIVE), model's Cast consumes it.
   // N=3: ReduceSum=3, EWAdd=3 (2 chain + 1 final), Reshape=1, EWMul=1,
-  //       Cast=2: one from the fusion (float→int64), one from the model (int64→float32).
+  //       Cast=2: one from the fusion (float->int32), one from the model (int32->float32).
   if (::testing::Test::IsSkipped()) return;
   AssertOpInQnnGraph(json_dir, "ReduceSum", 3);
   AssertOpInQnnGraph(json_dir, "ElementWiseAdd", 3);
   AssertOpInQnnGraph(json_dir, "Reshape", 1);
   AssertOpInQnnGraph(json_dir, "ElementWiseMultiply", 1);
   AssertOpInQnnGraph(json_dir, "Cast", 2);
+  CheckSequenceLengthGraph(json_dir, 3, 2, QNN_DATATYPE_FLOAT_32, false);
 }
 
 // FP16 element tensors. Fusion supports FP16 (TryFusion Step 6 allows it).
@@ -347,7 +352,7 @@ TEST_F(QnnHTPBackendTests, SequenceLengthFusion_Float16Elements) {
   AssertOpInQnnGraph(json_dir, "ElementWiseAdd", 3);       // N-1 chain + 1 final
   AssertOpInQnnGraph(json_dir, "Reshape", 1);              // {1,...,1} → {1}
   AssertOpInQnnGraph(json_dir, "ElementWiseMultiply", 1);  // zero mask (float16)
-  AssertOpInQnnGraph(json_dir, "Cast", 1);                 // float16 → int64
+  AssertOpInQnnGraph(json_dir, "Cast", 2);                 // float16 -> int32 -> int64
   CheckSequenceLengthGraph(json_dir, 3, 2, QNN_DATATYPE_FLOAT_16);
 }
 
@@ -385,7 +390,8 @@ TEST_F(QnnHTPBackendTests, SequenceLengthFusion_InitializerElement) {
   AssertOpInQnnGraph(json_dir, "ElementWiseAdd", 2);  // N-1=1 chain + 1 final
   AssertOpInQnnGraph(json_dir, "Reshape", 1);
   AssertOpInQnnGraph(json_dir, "ElementWiseMultiply", 1);
-  AssertOpInQnnGraph(json_dir, "Cast", 1);
+  AssertOpInQnnGraph(json_dir, "Cast", 2);
+  CheckSequenceLengthGraph(json_dir, 2, 2, QNN_DATATYPE_FLOAT_32);
 }
 
 // Element tensors come from upstream Relu ops in the same QNN partition.
@@ -422,7 +428,8 @@ TEST_F(QnnHTPBackendTests, SequenceLengthFusion_ElementFromUpstreamOp) {
   AssertOpInQnnGraph(json_dir, "ElementWiseAdd", 2);  // N-1=1 chain + 1 final
   AssertOpInQnnGraph(json_dir, "Reshape", 1);
   AssertOpInQnnGraph(json_dir, "ElementWiseMultiply", 1);
-  AssertOpInQnnGraph(json_dir, "Cast", 1);
+  AssertOpInQnnGraph(json_dir, "Cast", 2);
+  CheckSequenceLengthGraph(json_dir, 2, 2, QNN_DATATYPE_FLOAT_32);
 }
 
 // HTP-backend rejection: int64 element dtype falls back to CPU EP on HTP too.

@@ -53,9 +53,9 @@ std::unique_ptr<IQnnNodeGroup> SequenceLengthFusion::TryFusion(
   const SequenceState& sequence = candidate->sequence;
   const OrtNodeUnit* seq_len_unit_ptr = candidate->terminal_unit;
 
-  // Step 4: N >= 1 (SequenceConstruct must have at least one input).
+  // The sequence length must fit the INT32 arithmetic used by QNN.
   const size_t N = sequence.Length();
-  if (N == 0) {
+  if (N == 0 || N > static_cast<size_t>(INT32_MAX)) {
     return nullptr;
   }
 
@@ -176,17 +176,17 @@ Ort::Status SequenceLengthFusion::AddToModelBuilder(QnnModelWrapper& qmw, const 
 //     [N-1 ops; absent when N=1]
 //   Reshape(accum, {1})                        → float_sum  (NATIVE, {1})
 //   EWMul(float_sum, STATIC_ZERO_SCALAR)       → zero_float (NATIVE, {1}, ≈ 0.0f)
-//   Cast(zero_float, float→int64)              → zero_int64 (NATIVE, {1}, = 0)
-//   EWAdd(zero_int64, STATIC_N_const)          → length     (APP_READ or NATIVE, {1}, = N)
+//   Cast(zero_float, float→int32)              → zero_int32 (NATIVE, {1}, = 0)
+//   EWAdd(zero_int32, STATIC_N_const)          → length_int32 (NATIVE, {1}, = N)
+//   Cast(length_int32, int32→int64)            → length (APP_READ, {1}; graph outputs only)
 //
 // This replaces the previous Concat-based chain which created N full-size STATIC
 // zero tensors and a potentially large stacked intermediate.  The new chain uses
 // only {1,...,1} intermediates after ReduceSum — all very small regardless of N.
-// Node count grows as 2N+3 (vs. N+5 for the old design) but memory is O(1).
+// Node count is 2N+3 for internal outputs and 2N+4 for graph outputs; memory is O(1).
 //
-// Output is always registered as shape {1}. ONNX declares the output as scalar
-// {} but QNN HTP rejects rank-0 output tensors (error 3110); the byte count is
-// identical (8 bytes for int64) so ORT's buffer copy is correct either way.
+// QNN output tensors use shape {1} because HTP rejects rank-0 tensors (error 3110).
+// The ONNX graph output remains scalar INT64; its byte count is unchanged (8 bytes).
 // ---------------------------------------------------------------------------
 
 static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
@@ -197,6 +197,9 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
   const size_t N = sequence.Length();
   if (N < 1) {
     return MAKE_EP_FAIL("SequenceLengthFusion: SequenceConstruct has no inputs.");
+  }
+  if (N > static_cast<size_t>(INT32_MAX)) {
+    return MAKE_EP_FAIL("SequenceLengthFusion: sequence length exceeds INT32_MAX.");
   }
 
   const auto& sl_outputs = seq_length_unit.Outputs();
@@ -343,50 +346,63 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qmw,
           {float_sum_name, zero_scalar_name}, {zero_float_name}, {}, validate),
       "SequenceLengthFusion: failed to create zero-multiply.");
 
-  // Step 6: Cast(zero_float, float→int64) → zero_int64 ({1}, = 0).
-  const std::string zero_int_name = base + "_zero_int64";
+  // Cast the zero to INT32 for QNN arithmetic.
+  const std::string zero_int_name = base + "_zero_int32";
   {
     if (!qmw.IsQnnTensorWrapperExist(zero_int_name)) {
       QnnTensorWrapper zi_tw(zero_int_name, QNN_TENSOR_TYPE_NATIVE,
-                             QNN_DATATYPE_INT_64, QnnQuantParamsWrapper(),
+                             QNN_DATATYPE_INT_32, QnnQuantParamsWrapper(),
                              std::vector<uint32_t>{1u});
       RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(zi_tw)),
-                    "SequenceLengthFusion: failed to add zero_int64 tensor.");
+                    "SequenceLengthFusion: failed to add zero_int32 tensor.");
     }
     RETURN_IF_NOT(
         qmw.CreateQnnNode(
-            utils::UniqueNameGenerator().New(base + "_cast_int64", QNN_OP_CAST),
+            utils::UniqueNameGenerator().New(base + "_cast_int32", QNN_OP_CAST),
             QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_CAST,
             {zero_float_name}, {zero_int_name}, {}, validate),
         "SequenceLengthFusion: failed to create Cast.");
   }
 
-  // Step 7: STATIC N_const (int64, {1}, value = N).
   const std::string const_name = base + "_seq_len_const";
   if (!qmw.IsQnnTensorWrapperExist(const_name)) {
-    int64_t n_val = static_cast<int64_t>(N);
-    std::vector<uint8_t> data(sizeof(int64_t));
-    std::memcpy(data.data(), &n_val, sizeof(int64_t));
-    QnnTensorWrapper const_tw(const_name, QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_INT_64,
+    const int32_t n_val = static_cast<int32_t>(N);
+    std::vector<uint8_t> data(sizeof(n_val));
+    std::memcpy(data.data(), &n_val, sizeof(n_val));
+    QnnTensorWrapper const_tw(const_name, QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_INT_32,
                               QnnQuantParamsWrapper(), std::vector<uint32_t>{1u}, std::move(data));
     RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(const_tw)),
                   "SequenceLengthFusion: failed to add N constant tensor.");
   }
 
-  // Step 8: EWAdd(zero_int64, N_const) → length (= 0 + N = N).
-  // Every element tensor has flowed through Steps 2–7; no orphaned inputs.
-  const Qnn_TensorType_t out_type = GetSequenceOutputTensorType(qmw, final_output.name);
-  if (!qmw.IsQnnTensorWrapperExist(final_output.name)) {
-    QnnTensorWrapper out_tw(final_output.name, out_type, QNN_DATATYPE_INT_64,
+  const bool is_graph_output = GetSequenceOutputTensorType(qmw, final_output.name) == QNN_TENSOR_TYPE_APP_READ;
+  const std::string length_int_name = is_graph_output ? base + "_length_int32" : final_output.name;
+  if (!qmw.IsQnnTensorWrapperExist(length_int_name)) {
+    QnnTensorWrapper out_tw(length_int_name, QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_INT_32,
                             QnnQuantParamsWrapper(), std::vector<uint32_t>{1u});
     RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(out_tw)),
-                  "SequenceLengthFusion: failed to add output tensor.");
+                  "SequenceLengthFusion: failed to add INT32 length tensor.");
   }
   RETURN_IF_NOT(
       qmw.CreateQnnNode(utils::UniqueNameGenerator().New(seq_length_unit),
                         QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_ELEMENT_WISE_ADD,
-                        {zero_int_name, const_name}, {final_output.name}, {}, validate),
+                        {zero_int_name, const_name}, {length_int_name}, {}, validate),
       "SequenceLengthFusion: failed to create EWAdd.");
+
+  // Restore the ONNX INT64 type only at a graph output.
+  if (is_graph_output) {
+    if (!qmw.IsQnnTensorWrapperExist(final_output.name)) {
+      QnnTensorWrapper out_tw(final_output.name, QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_INT_64,
+                              QnnQuantParamsWrapper(), std::vector<uint32_t>{1u});
+      RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(out_tw)),
+                    "SequenceLengthFusion: failed to add INT64 graph output tensor.");
+    }
+    RETURN_IF_NOT(
+        qmw.CreateQnnNode(utils::UniqueNameGenerator().New(base + "_cast_output", QNN_OP_CAST),
+                          QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_CAST,
+                          {length_int_name}, {final_output.name}, {}, validate),
+        "SequenceLengthFusion: failed to create graph output Cast.");
+  }
 
   return Ort::Status();
 }

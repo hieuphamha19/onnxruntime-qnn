@@ -583,7 +583,8 @@ void AssertOpOutputShapesInQnnGraph(const std::filesystem::path& dump_dir,
                                     const std::string& op,
                                     uint32_t data_type,
                                     const std::vector<uint32_t>& expected_dims,
-                                    size_t expected_count) {
+                                    size_t expected_count,
+                                    std::optional<uint32_t> expected_tensor_type) {
   if (::testing::Test::IsSkipped()) return;
   std::filesystem::path json_path;
   ASSERT_TRUE(FindQnnJsonGraph(dump_dir, json_path)) << "No QNN JSON graph file found in " << dump_dir;
@@ -600,6 +601,9 @@ void AssertOpOutputShapesInQnnGraph(const std::filesystem::path& dump_dir,
         if (tensor.at("data_type").get<uint32_t>() != data_type) continue;
         ++count;
         EXPECT_EQ(tensor.at("dims"), nlohmann::json(expected_dims)) << output;
+        if (expected_tensor_type.has_value()) {
+          EXPECT_EQ(tensor.at("type").get<uint32_t>(), *expected_tensor_type) << output;
+        }
       }
     }
   } catch (const std::exception& ex) {
