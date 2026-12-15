@@ -314,7 +314,7 @@ def format_summary(report: dict, baseline: dict | None, growth_limit_mb: float =
         f"Baseline: `{baseline['qa_tag']}`." if baseline else "Baseline: unavailable (no prior snapshot loaded).",
         "",
         "Uncompressed Release binaries only. 1 MB = 1,000,000 bytes.",
-        f"Growth limit: more than {growth_limit_mb:g} MB per platform. Artifacts publish before the size check.",
+        f"Flag growth of more than {growth_limit_mb:g} MB per platform. Size growth produces warnings only.",
         "",
         "| Platform | Size (bytes) | Size (MB) | Previous (MB) | Change (bytes) | Change (%) |",
         "|---|---:|---:|---:|---:|---:|",
@@ -392,10 +392,6 @@ def main() -> None:
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary_path).open("a", encoding="utf-8") as output:
             output.write(summary)
-    if output_path := os.environ.get("GITHUB_OUTPUT"):
-        with Path(output_path).open("a", encoding="utf-8") as output:
-            output.write(f"size_threshold_exceeded={str(bool(alerts)).lower()}\n")
-            output.write(f"comparison_status={report['comparison_status']}\n")
     for alert in alerts:
         print(f"::warning::{alert}")
     print(summary)

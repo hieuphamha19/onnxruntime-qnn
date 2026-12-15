@@ -36,7 +36,7 @@ on:
         type: string
         default: ''
       qnn_ep_size_growth_limit_mb:
-        description: "Maximum nightly EP binary growth in MB per platform; larger increases fail a check after publishing."
+        description: "Flag nightly EP binary growth above this value in MB per platform; size growth does not fail the workflow."
         type: number
         default: 0.5
   workflow_dispatch:
@@ -117,9 +117,6 @@ jobs:
     name: "Publish QA artifacts to Artifactory"
     runs-on: [Linux, self-hosted, Build]
     needs: [build-artifacts]
-    outputs:
-      size_threshold_exceeded: ${{ steps.size_report.outputs.size_threshold_exceeded }}
-      size_comparison_status: ${{ steps.size_report.outputs.comparison_status }}
 
     steps:
       - uses: actions/checkout@v6
@@ -504,25 +501,3 @@ jobs:
         with:
           src_pattern: "*.*"
           qa_tag: ${{ env.QA_TAG }}
-
-  check-qnn-ep-size:
-    name: Check nightly QNN EP size growth
-    needs: publish-qa-artifacts
-    if: >-
-      needs.publish-qa-artifacts.outputs.size_comparison_status != '' &&
-      needs.publish-qa-artifacts.outputs.size_comparison_status != 'unavailable'
-    runs-on: [Linux, self-hosted, Build]
-    steps:
-      - name: Enforce size growth limit after publishing
-        env:
-          SIZE_THRESHOLD_EXCEEDED: ${{ needs.publish-qa-artifacts.outputs.size_threshold_exceeded }}
-          SIZE_GROWTH_LIMIT_MB: ${{ inputs.qnn_ep_size_growth_limit_mb }}
-          SIZE_COMPARISON_STATUS: ${{ needs.publish-qa-artifacts.outputs.size_comparison_status }}
-        run: |
-          if [ "$SIZE_COMPARISON_STATUS" = "partial" ]; then
-            echo "::warning::Some platforms have no baseline; only available comparisons were checked."
-          fi
-          if [ "$SIZE_THRESHOLD_EXCEEDED" = "true" ]; then
-            echo "::error::QNN EP binary growth exceeded ${SIZE_GROWTH_LIMIT_MB} MB. See the publishing job summary for platforms and sizes. Artifacts have already been published."
-            exit 1
-          fi

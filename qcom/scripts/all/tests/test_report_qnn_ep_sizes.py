@@ -107,8 +107,6 @@ def test_cli_writes_snapshots_and_job_summary(packages, monkeypatch, same_ref):
     summary_path = packages / "job-summary.md"
     summary_path.write_text("Existing summary\n")
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
-    output_path = packages / "job-output.txt"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
     baseline_path = packages / "previous.json"
     baseline_path.write_text(
         json.dumps(
@@ -146,7 +144,6 @@ def test_cli_writes_snapshots_and_job_summary(packages, monkeypatch, same_ref):
     assert summary_path.read_text() == "Existing summary\n" + summary
     status = "available" if same_ref else "unavailable"
     assert report["comparison_status"] == status
-    assert output_path.read_text() == f"size_threshold_exceeded=false\ncomparison_status={status}\n"
     html = (packages / "qnn-ep-sizes.html").read_text(encoding="utf-8")
     assert ("No platforms above the daily growth limit" if same_ref else "Comparison unavailable") in html
     assert ('class="status healthy"' in html) == bool(same_ref)
@@ -168,10 +165,8 @@ def test_growth_limit_boundary(limit, delta, exceeded):
         assert f"{delta:,} bytes" in alerts[0]
 
 
-def test_cli_alerts_save_reports_and_output_without_failing(packages, monkeypatch):
+def test_cli_alerts_save_reports_without_failing(packages, monkeypatch):
     monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    output_path = packages / "job-output.txt"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
     baseline = packages / "previous.json"
     baseline.write_text(
         json.dumps(
@@ -205,7 +200,8 @@ def test_cli_alerts_save_reports_and_output_without_failing(packages, monkeypatc
     assert len(report["alerts"]) == 6
     assert result.stdout.count("::warning::") == 6
     assert "### Size growth alerts" in (packages / "qnn-ep-sizes.md").read_text()
-    assert output_path.read_text() == "size_threshold_exceeded=true\ncomparison_status=available\n"
+    assert "::error::" not in result.stdout
+    assert "Size growth produces warnings only." in (packages / "qnn-ep-sizes.md").read_text()
     html = (packages / "qnn-ep-sizes.html").read_text(encoding="utf-8")
     assert "6 platforms above" in html
     assert html.count('class="card alert-card"') == 6
