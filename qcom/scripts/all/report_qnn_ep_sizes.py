@@ -2,7 +2,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
 
-"""Report uncompressed Release QNN EP binary sizes from nightly ZIP/TGZ packages."""
+"""Report uncompressed Release QNN EP binary sizes from nightly and release ZIP/TGZ packages."""
 
 import argparse
 import json
@@ -82,6 +82,22 @@ def snapshot_date(snapshot: dict) -> date | None:
     return None
 
 
+def snapshot_type(snapshot: dict) -> str:
+    kind = snapshot.get("report_type", "nightly" if snapshot["qa_tag"].startswith("nightly-") else "release")
+    if kind not in ("nightly", "release"):
+        raise ValueError(f"Invalid report type: {kind}")
+    return kind
+
+
+def snapshot_time(snapshot: dict) -> datetime:
+    if timestamp := snapshot.get("generated_at"):
+        result = datetime.fromisoformat(timestamp)
+        if result.tzinfo is None:
+            raise ValueError("Snapshot timestamp must include a timezone")
+        return result
+    return datetime.combine(snapshot_date(snapshot), datetime.min.time(), tzinfo=timezone.utc)
+
+
 def build_history(report: dict, baseline: dict | None) -> list[dict]:
     # shortcut: a missing baseline restarts history; reload retained reports when gap recovery is required.
     current_date = date.fromisoformat(report["date"])
@@ -90,7 +106,12 @@ def build_history(report: dict, baseline: dict | None) -> list[dict]:
     daily = {}
     for snapshot in [*snapshots, report]:
         run_date = snapshot_date(snapshot)
-        if snapshot["ref"] != report["ref"] or run_date is None or not cutoff <= run_date <= current_date:
+        if (
+            snapshot["ref"] != report["ref"]
+            or snapshot_type(snapshot) != snapshot_type(report)
+            or run_date is None
+            or not cutoff <= run_date <= current_date
+        ):
             continue
         snapshot_sizes(snapshot)
         daily[run_date] = {
@@ -99,6 +120,8 @@ def build_history(report: dict, baseline: dict | None) -> list[dict]:
             "commit_sha": snapshot.get("commit_sha", "unknown"),
             "ref": snapshot["ref"],
             "ep_version": snapshot.get("ep_version", "unknown"),
+            "report_type": snapshot_type(snapshot),
+            "generated_at": snapshot.get("generated_at"),
             "sizes": snapshot["sizes"],
         }
     return [daily[run_date] for run_date in sorted(daily)]
@@ -109,7 +132,21 @@ def select_baseline(report: dict, candidates: list[dict]) -> dict | None:
     eligible = []
     for candidate in candidates:
         run_date = snapshot_date(candidate)
-        if candidate["ref"] != report["ref"] or run_date is None or run_date > current_date:
+        if (
+            candidate["ref"] != report["ref"]
+            or snapshot_type(candidate) != snapshot_type(report)
+            or run_date is None
+            or run_date > current_date
+        ):
+            continue
+        if snapshot_type(report) == "release":
+            if run_date == current_date and not candidate.get("generated_at"):
+                continue
+            run_time = snapshot_time(candidate)
+            if run_time >= snapshot_time(report):
+                continue
+            snapshot_sizes(candidate)
+            eligible.append((run_date.isoformat(), run_time, candidate["qa_tag"], candidate))
             continue
         history = build_history(report, candidate)
         if len(history) > 1:
@@ -263,7 +300,7 @@ def format_html(report: dict) -> str:
         size = comparison.get("size_bytes")
         delta = comparison.get("change_bytes")
         flagged = comparison.get("above_limit", False)
-        change = f"{delta / 1_000_000:+.3f} MB vs previous date" if delta is not None else "No previous measurement"
+        change = f"{delta / 1_000_000:+.3f} MB vs previous report" if delta is not None else "No previous measurement"
         cards.append(
             f'<article class="card {"alert-card" if flagged else ""}"><h2>{label}</h2><strong>{size / 1_000_000:.3f} MB</strong><p>{change}{" · ABOVE LIMIT" if flagged else ""}</p></article>'
             if size is not None
@@ -276,9 +313,9 @@ def format_html(report: dict) -> str:
         rows.append(f'<tr class="{"total" if row[0] == "Window growth" else ""}">{cells}</tr>')
     alerts = report["alerts"]
     status = (
-        f"{len(alerts)} platform{'s' if len(alerts) != 1 else ''} above the daily growth limit"
+        f"{len(alerts)} platform{'s' if len(alerts) != 1 else ''} above the growth warning threshold"
         if alerts
-        else "No platforms above the daily growth limit"
+        else "No platforms above the growth warning threshold"
     )
     if report["comparison_status"] == "unavailable":
         status = "Comparison unavailable — no eligible previous measurement"
@@ -287,6 +324,7 @@ def format_html(report: dict) -> str:
     template = Template(Path(__file__).with_name("qnn_ep_sizes.html").read_text(encoding="utf-8"))
     return template.substitute(
         date=escape(report["date"]),
+        report_type=escape(snapshot_type(report).upper()),
         qa_tag=escape(report["qa_tag"]),
         commit=escape(report["commit_sha"]),
         version=escape(report["ep_version"]),
@@ -308,7 +346,7 @@ def format_html(report: dict) -> str:
 
 def format_summary(report: dict, baseline: dict | None, growth_limit_mb: float = 0.5) -> tuple[str, list[str]]:
     lines = [
-        "## Nightly QNN EP binary sizes",
+        "## QNN EP binary sizes",
         "",
         f"Current: `{report['qa_tag']}`; commit: `{report['commit_sha']}`.",
         f"Baseline: `{baseline['qa_tag']}`." if baseline else "Baseline: unavailable (no prior snapshot loaded).",
@@ -354,10 +392,12 @@ def main() -> None:
         "qa_tag": args.qa_tag,
         "commit_sha": os.environ.get("GITHUB_SHA", "local"),
         "ref": os.environ.get("GITHUB_REF", "local"),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
         "ep_version": (Path(__file__).resolve().parents[3] / "VERSION_NUMBER").read_text().strip(),
         "sizes": collect_sizes(args.build_dir),
     }
-    report["date"] = (snapshot_date(report) or datetime.now(timezone.utc).date()).isoformat()
+    report["date"] = (snapshot_date(report) or snapshot_time(report).date()).isoformat()
+    report["report_type"] = snapshot_type(report)
     candidates = []
     if args.baseline:
         candidates.append(json.loads(args.baseline.read_text(encoding="utf-8")))
@@ -372,7 +412,8 @@ def main() -> None:
                 print(f"::warning::Ignoring invalid size snapshot {path.name}: {error}")
     baseline = select_baseline(report, candidates)
     report["history"] = build_history(report, baseline)
-    baseline = report["history"][-2] if len(report["history"]) > 1 else None
+    if report["report_type"] == "nightly":
+        baseline = report["history"][-2] if len(report["history"]) > 1 else None
     summary, alerts = format_summary(report, baseline, args.growth_limit_mb)
     report["comparisons"] = compare_sizes(report, baseline, args.growth_limit_mb)
     compared = sum(row["previous_size_bytes"] is not None for row in report["comparisons"])

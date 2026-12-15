@@ -12,7 +12,7 @@ on:
   workflow_call:
     inputs: &common_inputs
       nightly_build:
-        description: "Use nightly package versioning and generate size reports for scheduled or manual runs."
+        description: "Use nightly package versioning. Size reports are generated regardless of this setting."
         type: boolean
         default: true
       skip_publish_qa:
@@ -32,11 +32,11 @@ on:
         type: boolean
         default: false
       qa_tag:
-        description: "Name of the build for QA purposes; leave blank to generate one based on today's date."
+        description: "QA build name: nightly-* tags use nightly report history, other tags use release history. Leave blank to generate a nightly tag."
         type: string
         default: ''
       qnn_ep_size_growth_limit_mb:
-        description: "Flag nightly EP binary growth above this value in MB per platform; size growth does not fail the workflow."
+        description: "Flag EP binary growth above this value in MB per platform; size growth does not fail the workflow."
         type: number
         default: 0.5
   workflow_dispatch:
@@ -449,15 +449,15 @@ jobs:
             echo "QA_TAG=${{ inputs.qa_tag }}" >> ${GITHUB_ENV}
           fi
 
-      - name: Report nightly QNN EP binary sizes
+      - name: Report QNN EP binary sizes
         id: size_report
-        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && inputs.nightly_build
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         env:
           SIZE_GROWTH_LIMIT_MB: ${{ inputs.qnn_ep_size_growth_limit_mb }}
         run: |
           baseline_dir=$(mktemp -d)
           current_report="${BUILD_ARTIFACTORY_REPO}/qa/${QA_TAG}/qnn-ep-sizes.json"
-          if inventory=$(jf rt search "${BUILD_ARTIFACTORY_REPO}/qa/nightly-*/qnn-ep-sizes.json" \
+          if inventory=$(jf rt search "${BUILD_ARTIFACTORY_REPO}/qa/*/qnn-ep-sizes.json" \
               --sort-by=created --sort-order=desc); then
             # Keep paths distinct; Python selects by snapshot ref/date, not upload time.
             printf '%s' "$inventory" | jq --arg current "$current_report" --arg target "$baseline_dir/" \

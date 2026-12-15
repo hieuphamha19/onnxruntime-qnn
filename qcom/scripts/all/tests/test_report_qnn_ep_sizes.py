@@ -8,7 +8,7 @@ import sys
 import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -21,6 +21,7 @@ from report_qnn_ep_sizes import (
     format_html,
     format_summary,
     select_baseline,
+    snapshot_type,
     trend_svg,
 )
 
@@ -145,7 +146,7 @@ def test_cli_writes_snapshots_and_job_summary(packages, monkeypatch, same_ref):
     status = "available" if same_ref else "unavailable"
     assert report["comparison_status"] == status
     html = (packages / "qnn-ep-sizes.html").read_text(encoding="utf-8")
-    assert ("No platforms above the daily growth limit" if same_ref else "Comparison unavailable") in html
+    assert ("No platforms above the growth warning threshold" if same_ref else "Comparison unavailable") in html
     assert ('class="status healthy"' in html) == bool(same_ref)
     assert html.count("<svg ") == 2
 
@@ -451,3 +452,82 @@ def test_cli_undated_baseline_is_consistently_unavailable(packages, monkeypatch)
     assert "Comparison unavailable" in html
     assert html.count("No previous measurement") == 6
     assert "unavailable" in (packages / "qnn-ep-sizes.md").read_text()
+
+
+def release_snapshot(run_date, timestamp=None, size=1000000, ref="refs/heads/rel-2.9.0"):
+    snapshot = history_snapshot(run_date, size, ref)
+    snapshot["qa_tag"] = f"qairt-ci-release-2.9.0-{run_date}"
+    if timestamp:
+        snapshot["generated_at"] = timestamp
+    return snapshot
+
+
+def test_release_baseline_separates_series_and_supports_same_day_releases():
+    current = release_snapshot("2026-12-15", "2026-12-15T12:00:00+00:00")
+    previous = release_snapshot("2026-12-15", "2026-12-15T09:00:00+00:00")
+    older = release_snapshot("2026-12-14")
+    future = release_snapshot("2026-12-15", "2026-12-15T13:00:00+00:00")
+    other = release_snapshot("2026-12-15", "2026-12-15T10:00:00+00:00", ref="refs/heads/rel-2.10.0")
+    undated_time = release_snapshot("2026-12-15")
+    nightly = history_snapshot("2026-12-14", ref=current["ref"])
+    assert snapshot_type(current) == "release"
+    assert select_baseline(current, [nightly, older, future, other, undated_time, previous]) is previous
+    assert select_baseline(current, [future, nightly, older]) is older
+    assert select_baseline(current, [future, nightly, undated_time]) is None
+    assert select_baseline(history_snapshot("2026-12-16", ref=current["ref"]), [previous]) is None
+    previous["history"] = [nightly]
+    assert len(build_history(current, previous)) == 1
+
+
+def test_release_baseline_can_precede_the_chart_window():
+    current = release_snapshot("2026-12-15", "2026-12-15T12:00:00+00:00", size=1600000)
+    previous = release_snapshot("2026-09-01")
+    assert select_baseline(current, [previous]) is previous
+    assert len(build_history(current, previous)) == 1
+    summary, alerts = format_summary({**current, "commit_sha": "abc"}, previous)
+    assert len(alerts) == 6
+    assert "+600,000 | +60.00%" in summary
+
+
+@pytest.mark.parametrize("timestamp", ["not-a-timestamp", "2026-12-15T09:00:00"])
+def test_release_baseline_rejects_invalid_timestamps(timestamp):
+    current = release_snapshot("2026-12-15", "2026-12-15T12:00:00+00:00")
+    with pytest.raises(ValueError):
+        select_baseline(current, [release_snapshot("2026-12-15", timestamp)])
+
+
+def test_cli_release_uses_same_day_baseline_and_keeps_daily_history(packages, monkeypatch):
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/rel-2.9.0")
+    today = datetime.now(timezone.utc).date().isoformat()
+    previous = release_snapshot(today, f"{today}T00:00:00+00:00", size=800)
+    previous["qa_tag"] = "qairt-ci-release-2.9.0-before"
+    retained = packages / "retained"
+    retained.mkdir()
+    (retained / "qnn-ep-sizes.json").write_text(json.dumps(previous))
+    script = Path(__file__).resolve().parents[1] / "report_qnn_ep_sizes.py"
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--build-dir",
+            str(packages),
+            "--qa-tag",
+            "qairt-ci-release-2.9.0-current",
+            "--baseline-dir",
+            str(retained),
+            "--growth-limit-mb",
+            "0.000199",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    report = json.loads((packages / "qnn-ep-sizes.json").read_text())
+    assert report["report_type"] == "release"
+    assert report["baseline_qa_tag"] == previous["qa_tag"]
+    assert report["comparison_status"] == "available"
+    assert len(report["history"]) == 1
+    assert len(report["alerts"]) == 6
+    html = (packages / "qnn-ep-sizes.html").read_text(encoding="utf-8")
+    assert "QNN EXECUTION PROVIDER / RELEASE" in html
+    assert html.count('class="card alert-card"') == 6
+    assert "vs previous report" in html

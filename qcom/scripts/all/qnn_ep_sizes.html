@@ -23,7 +23,7 @@ footer{font-size:12px;color:#52677f;padding:8px 0 24px}input:focus-visible{outli
 </style>
 </head>
 <body><main>
-<div class="eyebrow">QNN EXECUTION PROVIDER / NIGHTLY</div>
+<div class="eyebrow">QNN EXECUTION PROVIDER / $report_type</div>
 <h1>Binary size &amp; growth</h1>
 <p class="muted">$start to $date · $count recorded dates · Release binaries · 1 MB = 1,000,000 bytes</p>
 <p class="meta muted">EP $version · $qa_tag · Commit $commit · Baseline: $baseline</p>
@@ -41,7 +41,7 @@ footer{font-size:12px;color:#52677f;padding:8px 0 24px}input:focus-visible{outli
 </section>
 <section class="panel" aria-labelledby="history-title">
 <h2 id="history-title">Daily measurements</h2>
-<p class="muted">Size in MB, followed by change in MB and % versus the previous recorded date. Missing dates are omitted.</p>
+<p class="muted">Size in MB, followed by change in MB and % versus the previous recorded date. Each date keeps its latest report. Missing dates are omitted. Cards above compare with the baseline report, which may be from the same date for releases.</p>
 <div class="table-wrap"><table><caption class="muted">QNN EP binary size history and cumulative window growth</caption><thead><tr>$headers</tr></thead><tbody>$rows</tbody></table></div>
 </section>
 <footer>Measures onnxruntime_providers_qnn.dll / libonnxruntime_providers_qnn.so. Window growth uses the first available measurement for each platform. A missing baseline starts a new history.</footer>
