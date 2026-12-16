@@ -12,7 +12,7 @@
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/nonzero/nonzero_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/nonzero/nonzero_utils.h"
 
 namespace onnxruntime {
 namespace test {
