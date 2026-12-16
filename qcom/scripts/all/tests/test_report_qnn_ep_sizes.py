@@ -283,7 +283,7 @@ def test_history_window_dates_reruns_refs_and_compact_snapshots():
         ]
     )
     current = history_snapshot("2026-11-18", size=1500000)
-    history = build_history(current, baseline)
+    history = build_history(current, [baseline])
     assert len(history) == 60
     assert history[0]["date"] == "2026-09-20"
     assert history[-1]["sizes"][0]["size_bytes"] == 1500000
@@ -295,11 +295,11 @@ def test_history_window_dates_reruns_refs_and_compact_snapshots():
 def test_legacy_snapshot_seeds_history_from_qa_tag():
     baseline = history_snapshot("2026-11-16")
     del baseline["date"]
-    history = build_history(history_snapshot("2026-11-18"), baseline)
+    history = build_history(history_snapshot("2026-11-18"), [baseline])
     assert [snapshot["date"] for snapshot in history] == ["2026-11-16", "2026-11-18"]
     baseline["sizes"][0]["size_bytes"] = 0
     with pytest.raises(ValueError, match="Invalid snapshot size"):
-        build_history(history_snapshot("2026-11-18"), baseline)
+        build_history(history_snapshot("2026-11-18"), [baseline])
 
 
 def test_history_table_daily_and_window_growth_and_new_platform():
@@ -394,7 +394,7 @@ def test_select_baseline_uses_latest_eligible_comparison_date():
     same_day = history_snapshot("2026-11-18")
     assert select_baseline(current, [same_day, latest]) is latest
     same_day["history"] = [latest]
-    assert select_baseline(current, [older, same_day]) is same_day
+    assert select_baseline(current, [older, same_day]) is latest
     assert select_baseline(current, [future, other_ref, undated]) is None
 
 
@@ -505,17 +505,173 @@ def test_release_baseline_separates_series_and_supports_same_day_releases():
     assert select_baseline(current, [future, nightly, undated_time]) is None
     assert select_baseline(history_snapshot("2026-12-16", ref=current["ref"]), [previous]) is None
     previous["history"] = [nightly]
-    assert len(build_history(current, previous)) == 1
+    assert len(build_history(current, [previous])) == 1
 
 
 def test_release_baseline_can_precede_the_chart_window():
     current = release_snapshot("2026-12-15", "2026-12-15T12:00:00+00:00", size=1600000)
     previous = release_snapshot("2026-09-01")
     assert select_baseline(current, [previous]) is previous
-    assert len(build_history(current, previous)) == 1
+    assert len(build_history(current, [previous])) == 1
     summary, alerts = format_summary({**current, "commit_sha": "abc"}, previous)
     assert len(alerts) == 6
     assert "+600,000 | +60.00%" in summary
+
+
+def test_nightly_baseline_can_precede_the_chart_window():
+    current = history_snapshot("2026-12-16", size=1600000)
+    previous = history_snapshot("2026-09-01")
+    assert select_baseline(current, [previous]) is previous
+    assert len(build_history(current, [previous])) == 1
+    summary, alerts = format_summary(current, previous)
+    assert len(alerts) == 6
+    assert "+600,000 | +60.00%" in summary
+
+
+@pytest.mark.parametrize("same_day", [False, True])
+def test_cli_nightly_compares_before_window_even_on_rerun(packages, monkeypatch, same_day):
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    previous = history_snapshot("2026-09-01", size=400)
+    retained = packages / "retained"
+    candidates = [previous]
+    if same_day:
+        rerun = history_snapshot("2026-12-16", size=999)
+        rerun["history"] = [previous]
+        candidates = [rerun]
+    for index, candidate in enumerate(candidates):
+        folder = retained / str(index)
+        folder.mkdir(parents=True)
+        (folder / "qnn-ep-sizes.json").write_text(json.dumps(candidate))
+    script = Path(__file__).resolve().parents[1] / "report_qnn_ep_sizes.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--build-dir",
+            str(packages),
+            "--qa-tag",
+            "nightly-2026-12-16-current",
+            "--baseline-dir",
+            str(retained),
+            "--growth-limit-mb",
+            "0.0005",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads((packages / "qnn-ep-sizes.json").read_text())
+    assert report["baseline_qa_tag"] == previous["qa_tag"]
+    assert len(report["history"]) == 1
+    assert report["comparison_status"] == "available"
+    assert len(report["alerts"]) == 6
+    assert all(row["change_bytes"] == 600 for row in report["comparisons"])
+    assert "::warning::windows-arm64: increased by 600 bytes" in result.stdout
+    assert (packages / "qnn-ep-sizes.html").read_text().count('class="card alert-card"') == 6
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["missing_ref", "invalid_size", "invalid_timestamp", "invalid_date", "invalid_tag", "not_list", "not_object"],
+)
+def test_cli_release_rejects_malformed_nested_history_and_uses_older_report(packages, monkeypatch, problem):
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/rel-2.9.0")
+    today = datetime.now(timezone.utc).date()
+    older = release_snapshot((today - timedelta(days=2)).isoformat(), size=800)
+    broken = release_snapshot((today - timedelta(days=1)).isoformat(), size=900)
+    nested = release_snapshot((today - timedelta(days=3)).isoformat())
+    broken["history"] = [nested]
+    if problem == "missing_ref":
+        del nested["ref"]
+    elif problem == "invalid_size":
+        nested["sizes"][0]["size_bytes"] = 0
+    elif problem == "invalid_timestamp":
+        nested["generated_at"] = "not-a-timestamp"
+    elif problem == "invalid_date":
+        nested["date"] = "not-a-date"
+    elif problem == "invalid_tag":
+        nested["qa_tag"] = 123
+    elif problem == "not_object":
+        broken["history"] = [None]
+    else:
+        broken["history"] = {}
+    retained = packages / "retained"
+    for index, candidate in enumerate([older, broken]):
+        folder = retained / str(index)
+        folder.mkdir(parents=True)
+        (folder / "qnn-ep-sizes.json").write_text(json.dumps(candidate))
+    script = Path(__file__).resolve().parents[1] / "report_qnn_ep_sizes.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--build-dir",
+            str(packages),
+            "--qa-tag",
+            "qairt-ci-release-current",
+            "--baseline-dir",
+            str(retained),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads((packages / "qnn-ep-sizes.json").read_text())
+    assert report["baseline_qa_tag"] == older["qa_tag"]
+    assert [row["date"] for row in report["history"]] == [older["date"], report["date"]]
+    assert "::warning::Ignoring invalid size snapshot" in result.stdout
+    assert (packages / "qnn-ep-sizes.md").is_file()
+    assert (packages / "qnn-ep-sizes.html").is_file()
+
+
+@pytest.mark.parametrize("kind", ["nightly", "release"])
+def test_cli_recovers_history_after_interrupted_snapshot_chain(packages, monkeypatch, kind):
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    today = datetime.now(timezone.utc).date()
+    snapshots = [history_snapshot((today - timedelta(days=days)).isoformat(), size=800 + days) for days in [2, 1]]
+    for snapshot in snapshots:
+        snapshot["report_type"] = kind
+        snapshot["qa_tag"] = f"{kind}-{snapshot['date']}-previous"
+    retained = packages / "retained"
+    for index, snapshot in enumerate(reversed(snapshots)):
+        folder = retained / str(index)
+        folder.mkdir(parents=True)
+        (folder / "qnn-ep-sizes.json").write_text(json.dumps(snapshot))
+    script = Path(__file__).resolve().parents[1] / "report_qnn_ep_sizes.py"
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--build-dir",
+            str(packages),
+            "--qa-tag",
+            f"{kind}-{today.isoformat()}-current",
+            "--baseline-dir",
+            str(retained),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads((packages / "qnn-ep-sizes.json").read_text())
+    assert report["baseline_qa_tag"] == snapshots[-1]["qa_tag"]
+    assert [row["date"] for row in report["history"]] == [row["date"] for row in snapshots] + [today.isoformat()]
+    assert all(row["date"] in (packages / "qnn-ep-sizes.html").read_text() for row in snapshots)
+
+
+def test_daily_history_and_nightly_baseline_choose_latest_timestamp():
+    current = history_snapshot("2026-12-16")
+    stale = history_snapshot("2026-12-15", size=900)
+    stale["generated_at"] = "2026-12-15T09:00:00+00:00"
+    latest = {**stale, "generated_at": "2026-12-15T12:00:00+00:00", "sizes": current["sizes"]}
+    rerun = history_snapshot("2026-12-16")
+    rerun["history"] = [stale]
+    for candidates in [[latest, rerun], [rerun, latest]]:
+        assert select_baseline(current, candidates) is latest
+        history = build_history(current, candidates)
+        assert len(history) == 2
+        assert history[0]["generated_at"] == latest["generated_at"]
+        assert history[0]["sizes"] == latest["sizes"]
 
 
 @pytest.mark.parametrize("timestamp", ["not-a-timestamp", "2026-12-15T09:00:00"])

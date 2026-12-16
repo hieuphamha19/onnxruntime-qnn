@@ -83,7 +83,10 @@ def snapshot_date(snapshot: dict) -> date | None:
 
 
 def snapshot_type(snapshot: dict) -> str:
-    kind = snapshot.get("report_type", "nightly" if snapshot["qa_tag"].startswith("nightly-") else "release")
+    tag = snapshot["qa_tag"]
+    if not isinstance(tag, str):
+        raise ValueError("Snapshot QA tag must be a string")
+    kind = snapshot.get("report_type", "nightly" if tag.startswith("nightly-") else "release")
     if kind not in ("nightly", "release"):
         raise ValueError(f"Invalid report type: {kind}")
     return kind
@@ -98,22 +101,45 @@ def snapshot_time(snapshot: dict) -> datetime:
     return datetime.combine(snapshot_date(snapshot), datetime.min.time(), tzinfo=timezone.utc)
 
 
-def build_history(report: dict, baseline: dict | None) -> list[dict]:
-    # shortcut: a missing baseline restarts history; reload retained reports when gap recovery is required.
+def eligible_snapshots(report: dict, candidates: list[dict]) -> list[dict]:
+    snapshots = []
     current_date = date.fromisoformat(report["date"])
-    cutoff = current_date - timedelta(days=59)
-    snapshots = [*baseline.get("history", []), baseline] if baseline else []
-    daily = {}
-    for snapshot in [*snapshots, report]:
-        run_date = snapshot_date(snapshot)
+    for candidate in candidates:
+        run_date = snapshot_date(candidate)
         if (
-            snapshot["ref"] != report["ref"]
-            or snapshot_type(snapshot) != snapshot_type(report)
+            candidate["ref"] != report["ref"]
+            or snapshot_type(candidate) != snapshot_type(report)
             or run_date is None
-            or not cutoff <= run_date <= current_date
+            or run_date > current_date
         ):
             continue
-        snapshot_sizes(snapshot)
+        history = candidate.get("history", [])
+        if not isinstance(history, list):
+            raise ValueError("Snapshot history must be a list")
+        for snapshot in [*history, candidate]:
+            run_date = snapshot_date(snapshot)
+            if (
+                snapshot["ref"] != report["ref"]
+                or snapshot_type(snapshot) != snapshot_type(report)
+                or run_date is None
+                or run_date > current_date
+            ):
+                continue
+            snapshot_sizes(snapshot)
+            snapshot_time(snapshot)
+            snapshots.append(snapshot)
+    return snapshots
+
+
+def build_history(report: dict, candidates: list[dict]) -> list[dict]:
+    current_date = date.fromisoformat(report["date"])
+    cutoff = current_date - timedelta(days=59)
+    daily = {}
+    snapshots = sorted(eligible_snapshots(report, candidates), key=lambda item: (snapshot_time(item), item["qa_tag"]))
+    for snapshot in [*snapshots, report]:
+        run_date = snapshot_date(snapshot)
+        if not cutoff <= run_date <= current_date:
+            continue
         daily[run_date] = {
             "date": run_date.isoformat(),
             "qa_tag": snapshot["qa_tag"],
@@ -130,27 +156,18 @@ def build_history(report: dict, baseline: dict | None) -> list[dict]:
 def select_baseline(report: dict, candidates: list[dict]) -> dict | None:
     current_date = date.fromisoformat(report["date"])
     eligible = []
-    for candidate in candidates:
+    for candidate in eligible_snapshots(report, candidates):
         run_date = snapshot_date(candidate)
-        if (
-            candidate["ref"] != report["ref"]
-            or snapshot_type(candidate) != snapshot_type(report)
-            or run_date is None
-            or run_date > current_date
-        ):
-            continue
         if snapshot_type(report) == "release":
             if run_date == current_date and not candidate.get("generated_at"):
                 continue
             run_time = snapshot_time(candidate)
             if run_time >= snapshot_time(report):
                 continue
-            snapshot_sizes(candidate)
             eligible.append((run_date.isoformat(), run_time, candidate["qa_tag"], candidate))
             continue
-        history = build_history(report, candidate)
-        if len(history) > 1:
-            eligible.append((history[-2]["date"], run_date, candidate["qa_tag"], candidate))
+        if run_date < current_date:
+            eligible.append((run_date.isoformat(), snapshot_time(candidate), candidate["qa_tag"], candidate))
     return max(eligible, key=lambda entry: entry[:3])[3] if eligible else None
 
 
@@ -411,9 +428,7 @@ def main() -> None:
             except (KeyError, TypeError, ValueError) as error:
                 print(f"::warning::Ignoring invalid size snapshot {path.name}: {error}")
     baseline = select_baseline(report, candidates)
-    report["history"] = build_history(report, baseline)
-    if report["report_type"] == "nightly":
-        baseline = report["history"][-2] if len(report["history"]) > 1 else None
+    report["history"] = build_history(report, candidates)
     summary, alerts = format_summary(report, baseline, args.growth_limit_mb)
     report["comparisons"] = compare_sizes(report, baseline, args.growth_limit_mb)
     compared = sum(row["previous_size_bytes"] is not None for row in report["comparisons"])
