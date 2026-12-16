@@ -10,8 +10,7 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
 
 namespace onnxruntime {
 namespace test {
