@@ -3,9 +3,11 @@
 
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
+import textwrap
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import date, datetime, timedelta, timezone
@@ -24,6 +26,33 @@ from report_qnn_ep_sizes import (
     snapshot_type,
     trend_svg,
 )
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        [],
+        ["repo/qa/current/qnn-ep-sizes.json"],
+        ["repo/qa/current/qnn-ep-sizes.json", "repo/qa/previous/qnn-ep-sizes.json", "repo/qa/older/qnn-ep-sizes.json"],
+    ],
+)
+def test_workflow_download_spec_without_jq(tmp_path, paths):
+    workflow = Path(__file__).resolve().parents[4] / ".github/workflows/qualcomm-internal-release.yml"
+    step = workflow.read_text(encoding="utf-8").split("- name: Report QNN EP binary sizes", 1)[1].split("- name:", 1)[0]
+    code = re.search(r"python3 -c '(.*?)'", step, re.DOTALL).group(1)
+    current = "repo/qa/current/qnn-ep-sizes.json"
+    target = str(tmp_path / "snapshots with spaces") + "/"
+    Path(target).mkdir()
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(code), current, target],
+        input=json.dumps([{"path": path} for path in paths]),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    expected = [{"pattern": path, "target": target, "flat": "false"} for path in paths if path != current]
+    assert int(result.stdout) == len(expected)
+    assert json.loads(Path(target, "download-spec.json").read_text(encoding="utf-8")) == {"files": expected}
 
 
 @pytest.fixture

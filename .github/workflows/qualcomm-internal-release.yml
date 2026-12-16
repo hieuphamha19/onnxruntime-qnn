@@ -460,10 +460,16 @@ jobs:
           if inventory=$(jf rt search "${BUILD_ARTIFACTORY_REPO}/qa/*/qnn-ep-sizes.json" \
               --sort-by=created --sort-order=desc); then
             # Keep paths distinct; Python selects by snapshot ref/date, not upload time.
-            printf '%s' "$inventory" | jq --arg current "$current_report" --arg target "$baseline_dir/" \
-              '{files: [.[] | select(.path != $current) | {pattern: .path, target: $target, flat: "false"}]}' \
-              > "$baseline_dir/download-spec.json"
-            if [ "$(jq '.files | length' "$baseline_dir/download-spec.json")" -gt 0 ]; then
+            file_count=$(printf '%s' "$inventory" | python3 -c '
+          import json, sys
+          from pathlib import Path
+          current, target = sys.argv[1:]
+          files = [{"pattern": item["path"], "target": target, "flat": "false"}
+                   for item in json.load(sys.stdin) if item["path"] != current]
+          Path(target, "download-spec.json").write_text(json.dumps({"files": files}), encoding="utf-8")
+          print(len(files))
+          ' "$current_report" "$baseline_dir/")
+            if [ "$file_count" -gt 0 ]; then
               if ! jf rt download --spec "$baseline_dir/download-spec.json" --fail-no-op; then
                 echo "::warning::Some size snapshots could not be downloaded; using available snapshots."
               fi
